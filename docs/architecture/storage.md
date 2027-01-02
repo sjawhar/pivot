@@ -25,7 +25,6 @@ Each kind of entry has a prefix constant at the top of `state.py`:
 | `remote:` | `remote_name:hash` → present when `pivot push` found the object on the remote or sent it there, `pivot status --remote` found it there, or `pivot pull`, `pivot fetch`, `pivot commit`, a run's read or a restore from a remote run-cache row downloaded it from there. Plain `status` and `repro` read it as a hint (`reads.unavailable`); `pivot push` and `pivot status --remote` decide by the remote's own answer, not by this entry, and drop the entry of each object they find the remote lacks |
 | `remote_url:` | remote name → the URL its `remote:` entries were recorded for |
 | `nocommit:` | stage → `types.NoCommitRecord`: what the stage's outputs hold that no lock records yet |
-| `undeclared:` | stage → a version number and the `types.UndeclaredUse` of its last five results, newest first (a record of another version, or a malformed use, reads as none): what the run that made each one used and the stage does not declare, with a digest of what it found, and why nobody knows whether that is all. Written with the other records of a run where `core.watch_undeclared` is on, also where it used nothing more; a lock written by a run nobody watched, or by `pivot commit`, removes the record of its result |
 
 A file-hash key costs no system call to build; the stat in its value decides whether the cached
 hash still applies, so a link re-pointed at another file no longer matches.
@@ -394,6 +393,22 @@ user-facing rules and their limits are under [`pivot track`](../cli/index.md#piv
   same rule, so where links are refused and COPY is among the modes it looks up each object of
   the restore's list (`cache.restore_objects`), as the restore that copies it does.
 - A listing is also a cache object, at the directory's hash (`listing.store_object`).
+- What the runs that made a result used without declaring it (`types.UndeclaredUse`, with
+  `core.watch_undeclared`) is kept in the cache, not in StateDB (`storage/used_records.py`), so it
+  goes where the result goes: one JSON file per record at `used/<key[:2]>/<key[2:]>/<name>.json`,
+  beside the object store (beside the store that `files/` leads to, where it is a link). The key is
+  `used_records.result_key`, and the name a digest of all that the record says, its time (`made`)
+  included. So no file is ever written over, and writers need no lock. A write keeps the five
+  newest records of a result (`used_records.KEPT`), and of those that differ in their time alone
+  the newest. A file of another `_VERSION`, or one that does not parse, is no record. One that
+  cannot be read makes the answer "not known"; a run that cannot write its record logs a warning; a
+  push or a pull fails on either. The coordinator keeps a run's record once its lock is written,
+  with the setting on (`engine._keep_used`, `undeclared.Asker.keep`); a run with the setting off
+  keeps none and leaves the others as they are. Of a run nobody could watch, and for
+  `pivot commit`, `Asker.keep` keeps one only where the result has records already: the questions
+  of the newest, answered as things are now, and `unheard` saying nobody watched.
+  `gc.collect_used_records` removes records under the naming lock
+  ([`pivot gc`](../concepts/caching.md#pivot-gc)); `remote/used.py` keeps them on the remote.
 
 ## The naming lock and the register
 

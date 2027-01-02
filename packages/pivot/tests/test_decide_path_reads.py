@@ -632,6 +632,16 @@ UNDECLARED = (
     + "a stage's write beside its outputs), the run asks after that write and a prediction "
     + "before it, an accepted difference (``docs/design/decisions.md``)."
 )
+USED_RECORDS = (
+    "It reads what the runs that made a stage's result used without declaring it "
+    + "(``used_records.read``, under the cache's ``used/``), of the result its lock names, whose "
+    + "key holds the stage's outputs (``used_records.result_key``), so no other stage's run makes "
+    + "it. A write of the run lands there only where a stage's run keeps the record of the result "
+    + "it made, after that stage's decision, and where the run's read of a remote row adds the "
+    + "records the row brings (``run_cache._keep_uses``), which a prediction takes from the "
+    + "row itself (``Observer.brought``): no earlier write of the run changes what a decision "
+    + "reads there."
+)
 
 REASONS: tuple[str, ...] = (
     NOT_PREDICTED,
@@ -679,6 +689,7 @@ REASONS: tuple[str, ...] = (
     TERMINAL,
     TERMINAL_PATH,
     UNDECLARED,
+    USED_RECORDS,
 )
 """Each reason a function may make reads outside the view for. A reason answers for the reads
 a prediction makes in the function: those of a workspace path, or, where it reads none, the
@@ -1175,8 +1186,10 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     },
     "remote/run_cache.py": {
         "_fetch_row": {
-            "cache.Published(cache_dir) in published = cache.Published(cache_dir)": NOT_PREDICTED
+            "cache.Published(cache_dir) in published = cache.Published(cache_dir)": NOT_PREDICTED,
+            "_keep_uses(hit, cache_dir)": NOT_PREDICTED,
         },
+        "fetch_hit": {"_keep_uses(hit, cache_dir)": NOT_PREDICTED},
         "_members": {
             "disk.DISK in listing.read(None, record, published.cache_dir, view=disk.DISK, recorded_by=listing.RUN_CACHE_ROW_RECORDS, published=published)": CACHE_OBJECTS
         },
@@ -1184,8 +1197,11 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
             "cache.Published(cache_dir) in _members(record, cache.Published(cache_dir))": NOT_PREDICTED
         },
         "_unreadable_lock": {"open(path)": NOT_PREDICTED},
+        # a download's, the run's or a pull's: what the runs that made the row's result used
+        "_keep_uses": {"used_records.add": NOT_PREDICTED},
         "push_stage": {
-            "push_row(remote, cache_dir, stage_name, row.run_key, row.entry, row.objects, jobs=jobs, unstored=row.unstored)": NOT_PREDICTED
+            "used.push_kept(remote, stage_name, row.result, cache_dir)": NOT_PREDICTED,
+            "push_row(remote, cache_dir, stage_name, row.run_key, row.entry, row.objects, jobs=jobs, unstored=row.unstored)": NOT_PREDICTED,
         },
         "_existing_row": {
             "_repair(remote, cache_dir, named, listings, jobs, confirmed, local=local)": NOT_PREDICTED
@@ -1798,7 +1814,8 @@ OUTSIDE: dict[str, dict[str, dict[str, str]]] = {
     },
     "decision_inputs.py": {
         "Observer.undeclared_change": {
-            "self.asker.change(uses, result, self.state_db, read)": UNDECLARED
+            "used_records.read(self.store.cache_dir, result)": USED_RECORDS,
+            "self.asker.change(used_records.newest(uses), self.state_db, read)": UNDECLARED,
         },
     },
 }
@@ -1852,14 +1869,16 @@ NOT_CONTENT = frozenset(
         TERMINAL,
         TERMINAL_PATH,
         UNDECLARED,
+        USED_RECORDS,
     }
 )
 """The reasons a named exception (``EXCEPTIONS``) may rest on: each a read of no workspace or cache
 content that the run's earlier writes change on a prediction's way: a read on no such way
 (``NOT_PREDICTED``, ``RECORD_END``; ``MANIFEST_ROW``, a row kept only of the disk's own
-fingerprint), of a path no write of the run reaches (the control paths, the cache's trees, a
-library's or a loaded module's files, the interpreter's install, the kernel's tables, an anonymous
-memory file, a module no file holds, the process's terminal), of no path's content (whether a
+fingerprint), of a path no write of the run reaches (the control paths, the cache's trees, the
+records of what made the result a decision asks about (``USED_RECORDS``), a library's or a loaded
+module's files, the interpreter's install, the kernel's tables, an anonymous memory file, a module
+no file holds, the process's terminal), of no path's content (whether a
 filesystem refuses ``flock()`` or another process holds a lock, whether another path names a hashed
 file, a file's change time for a warning, a path's resolution outside the project, the name a code
 object holds, the one access read, held where it is called, an import callable kept or compared
@@ -1912,7 +1931,10 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "_native_environment": ("importlib.machinery.BuiltinImporter.find_spec('posix')",),
     },
     "decision_inputs.py": {
-        "Observer.undeclared_change": ("self.asker.change(uses, result, self.state_db, read)",),
+        "Observer.undeclared_change": (
+            "used_records.read(self.store.cache_dir, result)",
+            "self.asker.change(used_records.newest(uses), self.state_db, read)",
+        ),
     },
     "executor/core.py": {
         "_get_executor": (
@@ -1993,7 +2015,11 @@ EXCEPTIONS: dict[str, dict[str, tuple[str, ...]]] = {
         "resolve_path": ("p.resolve()", "(get_project_root() / p).resolve()"),
     },
     "read_warnings.py": {"mtime_ns": ("os.stat(path)",)},
-    "remote/run_cache.py": {"_unreadable_lock": ("open(path)",)},
+    "remote/run_cache.py": {
+        "_keep_uses": ("used_records.add",),
+        "_unreadable_lock": ("open(path)",),
+        "push_stage": ("used.push_kept(remote, stage_name, row.result, cache_dir)",),
+    },
     "restored_archive.py": {
         "<module>": (
             "_IO.open_code",

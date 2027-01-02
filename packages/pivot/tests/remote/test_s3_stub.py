@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import itertools
 import json
 import pathlib
 from typing import TYPE_CHECKING, TypedDict, cast
@@ -42,12 +45,16 @@ class _S3:
 
     answers: Iterator[str]
     sent: list[tuple[str, str, str | None, str | None, bytes]]
+    connections: set[asyncio.Transport]
 
     def __init__(self) -> None:
+        self.connections = set[asyncio.Transport]()
         self.answers = iter(_ANSWERS)
         self.sent = list[tuple[str, str, str | None, str | None, bytes]]()
 
     async def replay(self, request: web.Request) -> web.Response:
+        assert request.transport is not None
+        self.connections.add(request.transport)
         self.sent.append(
             (
                 request.method,
@@ -124,3 +131,85 @@ async def test_s3_row_calls_read_the_real_answers(s3: _S3) -> None:
         ("PUT", path, None, _ETAG, _BODY),
         ("GET", f"/{_BUCKET}/denied/ac/p/stage/{'1' * 64}.json", None, None, b""),
     ]
+
+
+async def _helper_read_three(remote: storage.S3Remote) -> list[keys.RowVersion | None]:
+    return [await remote.get_run_cache_entry("p/stage", digit * 64) for digit in "123"]
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_requests_of_one_block_share_a_client(s3: _S3, shared: bool) -> None:
+    """Each client has connections of its own, so the server counts the clients."""
+    s3.answers = itertools.repeat("get-missing")
+    remote = storage.S3Remote(f"s3://{_BUCKET}/fixture")
+
+    async with remote.one_client() if shared else contextlib.nullcontext():
+        assert await _helper_read_three(remote) == [None, None, None]
+        assert len(s3.connections) == (1 if shared else 3)
+
+    await remote.get_run_cache_entry("p/stage", "4" * 64)
+    assert len(s3.connections) == (2 if shared else 4), "the block's client ended with it"
+
+
+async def test_request_of_another_task_keeps_its_own_client(s3: _S3) -> None:
+    """The block's client closes with the block, whatever a task made before it still does."""
+    s3.answers = itertools.repeat("get-missing")
+    remote = storage.S3Remote(f"s3://{_BUCKET}/fixture")
+    opened = asyncio.Event()
+
+    async def read_once_opened() -> None:
+        await opened.wait()
+        await remote.get_run_cache_entry("p/stage", _RUN_KEY)
+
+    other = asyncio.create_task(read_once_opened())
+    async with remote.one_client(), asyncio.TaskGroup() as inside:
+        inside.create_task(_helper_read_three(remote)).add_done_callback(lambda _: opened.set())
+        await other
+    assert len(s3.connections) == 2
+
+
+async def test_cancelled_block_closes_its_client(s3: _S3, monkeypatch: pytest.MonkeyPatch) -> None:
+    s3.answers = itertools.repeat("get-missing")
+    remote = storage.S3Remote(f"s3://{_BUCKET}/fixture")
+    asked = asyncio.Event()
+    new_client = storage.S3Remote._new_client
+    closed = list[object]()
+
+    @contextlib.asynccontextmanager
+    async def recorded(self: storage.S3Remote) -> AsyncGenerator[object]:
+        async with new_client(self) as client:
+            yield client
+            closed.append(client)  # not where it is only forgotten
+
+    monkeypatch.setattr(storage.S3Remote, "_new_client", recorded)
+
+    async def read_then_wait() -> None:
+        async with remote.one_client():
+            await _helper_read_three(remote)
+            asked.set()
+            await asyncio.Event().wait()
+
+    reading = asyncio.create_task(read_then_wait())
+    await asked.wait()
+    assert closed == []
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+    assert len(closed) == 1
+
+
+async def test_client_that_cannot_open_fails_each_request_of_its_block(
+    s3: _S3, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A block opens its client with its first request, so the caller can report each request's
+    failure; once the client can open, the next request succeeds."""
+    s3.answers = itertools.repeat("get-missing")
+    remote = storage.S3Remote(f"s3://{_BUCKET}/fixture")
+
+    async with remote.one_client():
+        with monkeypatch.context() as broken:
+            broken.setenv("AWS_ENDPOINT_URL", "no url")
+            for _ in range(2):
+                with pytest.raises(exceptions.RemoteConnectionError):
+                    await remote.get_run_cache_entry("p/stage", _RUN_KEY)
+        assert await remote.get_run_cache_entry("p/stage", _RUN_KEY) is None

@@ -1130,7 +1130,7 @@ class _Observer:
             raise self.link_error
         return self.restoration
 
-    def undeclared_change(self, name: str, run_key: str, lock_data: LockData) -> UndeclaredAnswer:
+    def undeclared_change(self, run_key: str, lock_data: LockData) -> UndeclaredAnswer:
         self.calls.append(("undeclared_change", run_key))
         return self.undeclared
 

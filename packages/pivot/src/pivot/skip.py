@@ -217,9 +217,7 @@ class Observer(RestartProofs, Protocol):
         ``params`` and ``hashes``, the decision's; the miss; or None."""
         ...
 
-    def undeclared_change(
-        self, name: str, run_key: str, lock_data: LockData
-    ) -> types.UndeclaredAnswer:
+    def undeclared_change(self, run_key: str, lock_data: LockData) -> types.UndeclaredAnswer:
         """Whether the result ``lock_data`` records at ``run_key`` still holds, of what the run
         that made it used without declaring it (``undeclared.Asker``)."""
         ...
@@ -519,7 +517,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                 dep_hashes=hashes,
                 changes=changes,
             )
-        undeclared = observer.undeclared_change(stage.name, run_key, lock_data)
+        undeclared = observer.undeclared_change(run_key, lock_data)
         if undeclared.changed is not None:
             # No stored run is looked for: the newest one with this run key is this result
             return make_decision(
@@ -580,7 +578,7 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
                     "{reason}; remote run cache: {detail}", reason=reason, detail=remote.detail
                 )
     if row is not None:
-        undeclared = observer.undeclared_change(stage.name, run_key, row.lock_data)
+        undeclared = observer.undeclared_change(run_key, row.lock_data)
         if undeclared.changed is None:
             return make_decision(
                 stage.name,
@@ -663,7 +661,7 @@ def _waiting_recovery(  # noqa: PLR0913 - what the lock's run key is made of bes
         run_key = run_history.stage_run_key(
             strip_rerun_marks(stage.fingerprint), params, stage.deps.values(), found, stage.outs
         )
-        if observer.undeclared_change(stage.name, run_key, lock_data).changed is not None:
+        if observer.undeclared_change(run_key, lock_data).changed is not None:
             return None
     if not outputs.unavailable and not outputs.empty_dirs_unrecorded:
         return Recovery.UPSTREAM

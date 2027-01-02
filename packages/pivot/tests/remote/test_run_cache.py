@@ -8,7 +8,7 @@ import yaml
 
 from pivot import run_history, types, yaml_config
 from pivot.remote import run_cache
-from pivot.storage import lock, state
+from pivot.storage import lock, state, used_records
 from tests import deep_input_support, recursion_gc_cases, recursion_gc_support
 
 if TYPE_CHECKING:
@@ -113,7 +113,14 @@ def test_stage_row_deep_lock_params_reports_named_failure(tmp_path: pathlib.Path
     )
     deep_input_support.assert_no_generic_report(result.detail)
     assert run_cache.stage_row("p/good", [], [], tmp_path, tmp_path / "cache") == (
-        run_cache.StageRow(key, entry, [], "", {})
+        run_cache.StageRow(
+            key,
+            entry,
+            [],
+            "",
+            {},
+            used_records.result_key(run_history.local_run_cache_key(key), {}),
+        )
     )
     assert sibling.path.exists()
     assert stage_lock.path.read_bytes() == content
@@ -147,4 +154,5 @@ def test_stage_row_stack_allowed_lock_params_keeps_row(tmp_path: pathlib.Path) -
             run_history.serialize_to_bytes(entry),
         )
     result = run_cache.stage_row("p/s", [], [], tmp_path, tmp_path / "cache")
-    assert result == run_cache.StageRow(expected_key, entry, [], "", {})
+    made = used_records.result_key(run_history.local_run_cache_key(expected_key), {})
+    assert result == run_cache.StageRow(expected_key, entry, [], "", {}, made)

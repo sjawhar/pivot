@@ -33,6 +33,10 @@ size and file count. `<state dir>` is `core.state_dir`, which defaults to `.pivo
     trees/
       a1/
         b2c3d4e5f6g7h8     # a complete directory for symlink checkout: each file a hard link of its object, or a copy
+    used/
+      c4/
+        d5e6f7a8…/           # one result of a stage (see What a stage uses and does not declare)
+          0a1b2c3d….json     # what one run that made it used and the stage does not declare
     projects/
       3f2a1c0d9e8b7a65.json  # one view of a project that uses this cache (see below)
     mounts/
@@ -944,12 +948,13 @@ summaries, the RPC answer for a mapped stage) counts it where it counts a
    A remote miss other than no row also names why the row could not be used.
 
 With `core.watch_undeclared` on, steps 4 and 5 and the recovery of a waiting stage
-ask one question more before they keep a result: whether something its run used and
-the stage does not declare has changed
+ask one question more before they keep a result: whether something that the runs which made it
+used, and the stage does not declare, has changed
 ([What a stage uses and does not declare](#what-a-stage-uses-and-does-not-declare)).
 If so, the stage gives `run`, with that reason, and reads no row. Where nobody knows all that the
 run used, the outcome stays as it is, and its reason says that
-([What is not known](#what-is-not-known)).
+([What is not known](#what-is-not-known)). The read of a remote row also asks the remote for the
+records of its result: where that request fails, the row is a miss, and the stage runs.
 
 Incremental stages, unsafe fingerprints, outputs the run cache does not restore
 (such as metrics), and source-trust rerun marks make rows ineligible. Force
@@ -1026,10 +1031,30 @@ On a machine other than Linux on x86-64, C code and started programs are not hea
 nobody watches what a stage uses: Pivot then decides as with the setting off, and says so.
 
 The setting can only add a run: a stage
-that runs without the setting runs with it too. The record belongs to one result of the stage, in
-the state database of the project where the stage ran, so a clone, a result from a remote and a
-result from before the setting was on have none, and nothing more is compared for them. Pivot then
-says that [it is not known](#what-is-not-known) whether something else changed.
+that runs without the setting runs with it too. The record belongs to one result of the stage and
+lies in the cache beside that result's objects (`used/` in the
+[cache's layout](#content-addressable-cache)), so every checkout that uses the cache has it, and
+`pivot push`, `pivot pull`, `pivot fetch`, `pivot repro --push` and `--remote-run-cache` carry it
+to and from the remote with the result
+([What Gets Transferred](../guides/remote-storage.md#what-gets-transferred)). It names a place in
+the project, or outside it in the same git checkout, by the path from the project, so each checkout
+looks at its own. It names any other place by its absolute path: where a machine has something else
+there, in another home directory for example, the stage runs once more, unless
+[only an import](#what-only-an-import-used) used it. A result that has no record, such as one from
+before the setting was on, is compared no further, and Pivot says that
+[it is not known](#what-is-not-known) whether something else changed.
+
+More than one run can make the same result, each with another content of something it does not
+declare. The cache keeps the five newest records of each result, newest by the clock of the
+machine that wrote each one, and the newest decides. Where it says that something changed, an
+older record still keeps the result if nothing of what it says would run the stage. It has to have
+each place that changed as it is now, or to be the record of a run in which everything was heard
+(nothing of it is [not known](#what-is-not-known)). So two checkouts that differ in such a place run
+the stage once each, and not in turns.
+
+A record holds the value of a variable as a digest, made with a key that is in Pivot's source and
+so public: whoever can read the cache or the remote can check a guess at a short value, such as a
+PIN or a short password, against it.
 
 | The stage used | Its change runs the stage |
 |---|---|
@@ -1136,8 +1161,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
   stage that asks for it runs in each `pivot repro`.
 - `pivot repro`, its dry run, `pivot status` and `pivot verify` ask this question. The other
   commands decide as without the setting: plain `pivot commit` leaves a stage alone that only
-  such a change would run, and `pivot commit NAME` records the outputs as current and forgets
-  what their run used.
+  such a change would run, and `pivot commit NAME` records the outputs as current, whatever
+  their run used: their result is then [not known](#what-is-not-known).
 - A `--no-commit` run leaves no record, and `pivot repro --watch` does not wake for a file no
   stage declares.
 - A stage whose own code asks for every file under which Python would look for a module (`m.py`,
@@ -1191,8 +1216,9 @@ Stage: train
   variable is not what its result was made with: `pivot config unset excused.BUILD_ID`.
 - Pivot refuses a line without a reason. It also refuses a path in the project: name that file in
   `.pivotignore`.
-- Write the path as Pivot names it in the reason for a run. The line covers that one path: for a
-  folder its list of names, not the files in it.
+- Write the absolute path that Pivot names in the reason for a run, or that of the place where it
+  names one from the project (`../host.conf`). The line covers that one path: for a folder its list
+  of names, not the files in it.
 - Nothing is named for a stage that waits for another one, or that runs because its code, a parameter
   or an input changed: Pivot does not compare what else its last result used.
 - What [only an import used](#what-only-an-import-used) can be excused too. A change of it then no
@@ -1208,8 +1234,19 @@ Pivot cannot always know all that the run of a result used:
   them it needs, one that uses the network does not say what came back, and one that appends to a
   file (`open("runs.log", "a").write("done")`) may depend on what was there.
 - A file whose name is not UTF-8 is in no record, and the stage says so.
-- Nobody watched a run with the setting off. The record of a run on another machine is not here, nor
-  is it in a clone, or after `pivot commit` recorded the outputs.
+- Nobody watches a run with the setting on where nobody can watch what a stage uses (on a Mac, or
+  after a fault of the watch), nor the run of a result that `pivot commit` records. Such a result
+  gets a record only where it has one already: the questions of the newest one, with what is there
+  now. Left out is a place of which nobody can tell then, such as a file that cannot be read: a later
+  change of it runs nothing. That record counts as one with gaps: the result stays not known, and a
+  later change of one of the other places runs the stage, as the newest record decides
+  ([above](#what-a-stage-uses-and-does-not-declare)), in each checkout that gets the record. So of
+  two checkouts on one cache, after `pivot commit NAME` in one, the other runs the stage where one
+  of those places holds other content there, which no older record of the result has.
+- A run and a `pivot commit` with the setting off keep no record and leave the others of the result
+  as they are. A result has no record where only such runs or an older Pivot made it, where the
+  cache that held its records was deleted or a record of it cannot be read, or where it travelled
+  by a push, a pull or a fetch run with the setting off, which carry no record.
 
 Such a stage is kept where all that is known is unchanged: that something is not known never runs a
 stage. But no command calls it unchanged:
@@ -1594,6 +1631,13 @@ plan. A `--dry-run` prunes nothing and reports exactly what a real run would rem
 refused at the prompt (or without a terminal and without `--yes`) prunes nothing and removes
 nothing. The first `pivot gc` of a project that has never cached anything finds no cache
 directory, reports nothing to remove and exits 0.
+
+A collection also removes each record of what a result's runs used
+([What a stage uses and does not declare](#what-a-stage-uses-and-does-not-declare)) that is older
+than `--grace-hours`, once one of its result's outputs is named by none of the records in
+[What Keeps a Cache Object Alive](#what-keeps-a-cache-object-alive): nothing can restore that
+result then. A result with no outputs keeps its records. The plan, its counts and `--dry-run`
+leave these records out, and a collection that keeps every object removes none of them.
 
 ## Relationship to Other Concepts
 

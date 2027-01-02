@@ -138,6 +138,7 @@ def _commit_stages(
     overrides = parameters.load_params_yaml(pipeline, validate_values=False, foresee=None)
 
     state_dbs = decision_inputs.StateDBs()
+    asker = undeclared.asker(project_root, store, pipeline)
 
     try:
         for stage_name in targets:
@@ -556,11 +557,15 @@ def _commit_stages(
             # An unsafe fingerprint may match a run whose captured values differed, and a carried
             # rerun mark means the outputs came from code the fingerprint does not describe: never
             # file either. A carried mark also removes any entry an earlier run filed at this key.
-            deferred = DeferredWrites(
-                clear_no_commit_record=True,
+            deferred = DeferredWrites(clear_no_commit_record=True)
+            if asker is not None and store.cache_dir is not None:
                 # A person vouches for this result, whatever the run that made it used
-                undeclared_use=undeclared.use_of(input_hash, output_hashes_by_key, None),
-            )
+                asker.keep(
+                    store.cache_dir,
+                    undeclared.use_of(input_hash, output_hashes_by_key, None),
+                    stage_db,
+                    file_hash_entries,
+                )
             if reusable and not checked.prepared.code.unsafe_fingerprint:
                 cached_paths = {
                     types.identity_key(out.identity)

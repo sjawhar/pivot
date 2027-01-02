@@ -3,7 +3,6 @@ from __future__ import annotations
 import atexit
 import contextlib
 import functools
-import hashlib
 import importlib.machinery
 import json
 import logging
@@ -20,19 +19,19 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, display, ignore, types, view_finder
-from pivot.storage import cache, run_writes
+from pivot import config, display, exceptions, ignore, types, view_finder
+from pivot.storage import cache, run_writes, used_records
 from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+    from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 
     import incremental_watch
 
     from pivot import registry
     from pivot.storage import listing, state
     from pivot.storage import store as store_mod
-    from pivot.types import DeferredWrites, HashInfo, LockData
+    from pivot.types import DeferredWrites, HashInfo
 
 type _Answer = str | bool | None
 
@@ -50,10 +49,12 @@ _UNASKED: Final = (
     "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
     "declaring it has changed: %s. It decides as it does with the setting off."
 )
-NO_RECORD: Final = UndeclaredAnswer(
-    unknown=("nobody watched the run that made this result, or its record is not here",)
+_UNKEPT: Final = (
+    "core.watch_undeclared is on, and pivot cannot keep what a result used without declaring it: "
+    "%s. A later change of that will not run its stage again."
 )
-"""The answer for a result of a run with the setting off, of another machine or in a clone."""
+NO_RECORD: Final = UndeclaredAnswer(unknown=(used_records.NOBODY_WATCHED,))
+"""The answer for a result of a run with the setting off, or that came here without its record."""
 _ONLY_AT_IMPORT: Final = (
     "only the import of {modules} used {them}, and the stage's own code gets at nothing there"
 )
@@ -62,8 +63,8 @@ _CHANGED_AT_IMPORT: Final = (
 )
 # So many reasons why something is not known are kept of one result, and how many others there are
 _REASONS: Final = 3
-# The engine digests a variable's value with a key. This one is no secret: who can read the state
-# database can still guess at a short value.
+# The engine digests a variable's value with a key. This one is no secret: who can read the cache or
+# the remote can still guess at a short value.
 _KEY: Final = b"pivot core.watch_undeclared".ljust(32)
 # The suffixes under which Python looks for a module, "" for its folder, and those it has asked for
 # once it reached the source
@@ -73,19 +74,6 @@ _BEFORE_SOURCE: Final = (*importlib.machinery.EXTENSION_SUFFIXES, ".py")
 _LOOK: Final = "look "
 # A file system stamps a write with the time of its clock's last tick
 _TICK_NS: Final = 10_000_000
-
-
-def result_key(input_hash: str, output_hashes: Mapping[str, HashInfo]) -> str:
-    """The key of one result of a stage: its run cache key and the hash of each output, by
-    identity key. A record made for one result says nothing about another."""
-    outputs = sorted((name, info["hash"]) for name, info in output_hashes.items())
-    return hashlib.sha256(json.dumps([input_hash, outputs]).encode()).hexdigest()
-
-
-def lock_key(input_hash: str, lock_data: LockData) -> str:
-    """``result_key`` of the result ``lock_data`` records."""
-    hashes = {types.identity_key(out): info for out, info in lock_data["output_hashes"].items()}
-    return result_key(input_hash, hashes)
 
 
 class Used(NamedTuple):
@@ -98,10 +86,12 @@ class Used(NamedTuple):
 def use_of(
     input_hash: str, output_hashes: Mapping[str, HashInfo], used: Used | None
 ) -> UndeclaredUse:
-    """The record of one result, whose run used ``used``. None, where nobody watched, removes an
-    older record of that result."""
+    """The record of one result, whose run used ``used``: None where nobody watched."""
+    hashes = {name: info["hash"] for name, info in output_hashes.items()}
     return UndeclaredUse(
-        result=result_key(input_hash, output_hashes),
+        result=used_records.result_key(input_hash, hashes),
+        outputs=sorted(set(hashes.values())),
+        made="",  # ``used_records.keep`` says when
         finds=[] if used is None else used.finds,
         unheard=None if used is None else used.unheard,
     )
@@ -381,6 +371,9 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
         questions = _questions(str(root), record, _worker.temporary)
         places, variables = set(record["earlier"]), set(record["earlier_variables"])
         told, moved = list[UndeclaredFind](), dict[str, int]()
+        # Not by ``git``, whose import of dulwich each worker would pay for
+        folders = (str(root), *_above(str(root)))
+        checkout = next((one for one in folders if os.path.lexists(f"{one}/.git")), None)
         for question, now in zip(questions, _answers(root, questions, _look), strict=True):
             name = _path_of(question)
             if "variable" in question:
@@ -389,7 +382,8 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
             else:
                 then = _then(root, record, question, now, moved)
                 carried = name in places
-            told.append(UndeclaredFind(question=question, answer=then, carried=carried))
+            kept = question if checkout is None else _from_project(root, checkout, question)
+            told.append(UndeclaredFind(question=kept, answer=then, carried=carried))
             unreached = record["unreached_variables" if "variable" in question else "unreached"]
             if name in unreached:
                 told[-1]["unreached"] = unreached[name]
@@ -466,10 +460,26 @@ def _questions(
     ]
 
 
+def _asked(finds: Iterable[UndeclaredFind]) -> set[str]:
+    """The questions of ``finds``, each as a text."""
+    return {json.dumps(find["question"], sort_keys=True) for find in finds}
+
+
 def _path_of(question: dict[str, Any]) -> str:
     """The path or the variable that ``question`` names."""
     ((_, of),) = question.items()
     return of if isinstance(of, str) else of[0]
+
+
+def _from_project(root: pathlib.Path, checkout: str, question: dict[str, Any]) -> dict[str, Any]:
+    """``question``, with a place in the git checkout of the project, but outside the project, named
+    from the project: another checkout asks for its own."""
+    ((kind, of),) = question.items()
+    path = _path_of(question)
+    if kind == "variable" or not os.path.isabs(path) or checkout not in (path, *_above(path)):
+        return question
+    path = os.path.relpath(path, root)
+    return {kind: path if isinstance(of, str) else [path, *of[1:]]}
 
 
 def _is_text(name: str) -> bool:
@@ -620,7 +630,7 @@ class _Shared(NamedTuple):
     """The looks that decisions share (``Asker._contents_now``)."""
 
     at: tuple[int, int] | None
-    looks: dict[tuple[pathlib.Path, str], _Looks]  # by state database and path
+    looks: dict[tuple[pathlib.Path | None, str], _Looks]  # by state database and path
 
 
 _WARNS: Final = threading.Lock()
@@ -660,7 +670,7 @@ class Asker:
         self._reading: threading.Lock = threading.Lock()
         self._read: dict[str, FileHashEntry] = {}
         # What a stage of this run left, by state database and path (``_contents_then``)
-        self._left: dict[tuple[pathlib.Path, str], _Content] = {}
+        self._left: dict[tuple[pathlib.Path | None, str], _Content] = {}
         self._sharing: threading.Lock = threading.Lock()
         self._shared: _Shared = _Shared(None, {})
         self._running: int = 0  # stages in a worker
@@ -670,20 +680,37 @@ class Asker:
 
     def change(
         self,
-        uses: Iterable[UndeclaredUse],
-        result: str,
-        state_db: state.StateDB,
+        uses: Sequence[UndeclaredUse],
+        state_db: state.StateDB | None,
         read: list[FileHashEntry],
     ) -> UndeclaredAnswer:
-        """Whether something that the result ``result`` used has changed, of a stage whose records
-        are ``uses``, why nobody knows whether something else has, and what has changed that the
-        settings excuse. ``read`` gets each file hash that ``state_db`` lacks, for the caller to
-        save."""
-        use = next((use for use in uses if use["result"] == result), None)
-        if use is None:
+        """Whether something that a result used has changed, whose records are ``uses``, newest
+        first, why nobody knows whether something else has, and what has changed that the settings
+        excuse. ``read`` gets each file hash that ``state_db`` lacks, for the caller to save.
+
+        More than one run can have made the result, each with another content of something, as in two
+        checkouts that share a cache: it holds where one of them would find all as it was. Of what
+        the newest finds changed, an older one has to find each as it was itself, unless everything
+        was heard in its run: the newest can have used what nobody heard the older one use."""
+        if not uses:
             return NO_RECORD
+        newest, _, found = self._change_of(uses[0], state_db, read)
+        if newest.changed is not None:
+            changed = _asked(find for find in found if "unreached" not in find)
+            for use in uses[1:]:
+                older, compared, found = self._change_of(use, state_db, read)
+                same = (_asked(compared) if use["unheard"] else changed) - _asked(found)
+                if older.changed is None and changed <= same and self._fault is None:
+                    return older
+        return newest
+
+    def _change_of(
+        self, use: UndeclaredUse, state_db: state.StateDB | None, read: list[FileHashEntry]
+    ) -> tuple[UndeclaredAnswer, list[UndeclaredFind], list[UndeclaredFind]]:
+        """``change`` of the one record ``use``, what of it was compared, and what of that changed
+        without what the settings excuse."""
         if self._fault is not None:
-            return UndeclaredAnswer(unknown=(self._fault,))
+            return UndeclaredAnswer(unknown=(self._fault,)), [], []
         declared = self._learn()
         compared = [find for find in use["finds"] if self._is_compared(find, declared)]
         try:
@@ -705,7 +732,7 @@ class Asker:
             why = f"{type(error).__name__}: {error}"
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
             warn_unasked(why)
-            return UndeclaredAnswer(unknown=(self._fault,))
+            return UndeclaredAnswer(unknown=(self._fault,)), [], []
         uncounted = tuple(f"{what}: {how}" for what, _, how in _only_at_import(compared, most=None))
         excused = self._excused_lines(found)
         found = [find for find in found if self._excuse(find) is None]
@@ -718,7 +745,8 @@ class Asker:
         ]
         changed = [find for find in found if "unreached" not in find]
         if not changed:
-            return UndeclaredAnswer(unknown=tuple(unknown), uncounted=uncounted, excused=excused)
+            kept = UndeclaredAnswer(unknown=tuple(unknown), uncounted=uncounted, excused=excused)
+            return kept, compared, found
         shown = _names_of(changed)
         who = (
             "an import or an earlier stage in its worker"
@@ -727,25 +755,30 @@ class Asker:
         )
         them = "it" if len(changed) == 1 else "them"
         what = _what_changed(shown, changed)
-        return UndeclaredAnswer(
+        answer = UndeclaredAnswer(
             f"{what}; {who} used {them}, and the stage does not declare {them}",
             uncounted=uncounted,
             excused=excused,
         )
+        return answer, compared, found
 
     def _excuse(self, find: UndeclaredFind) -> str | None:
-        """Why the settings excuse a change of what ``find`` asks about, None where they do not.
-        A file of the project can have a variable's name."""
+        """The name under which the settings excuse a change of what ``find`` asks about, None where
+        they do not. A file of the project can have a variable's name."""
         name = _path_of(find["question"])
-        is_variable = "variable" in find["question"]
-        return self._excused.get(name) if is_variable != os.path.isabs(name) else None
+        if "variable" not in find["question"]:
+            name = os.path.normpath(os.path.join(self._root, name))
+        elif os.path.isabs(name):
+            return None
+        return name if name in self._excused else None
 
     def _excused_lines(self, found: list[UndeclaredFind]) -> tuple[str, ...]:
         """A line for each name among the changes ``found`` that the settings excuse."""
         finds = dict[str, list[UndeclaredFind]]()
         for find in found:
-            if self._excuse(find) is not None:
-                finds.setdefault(_path_of(find["question"]), []).append(find)
+            name = self._excuse(find)
+            if name is not None:
+                finds.setdefault(name, []).append(find)
         return tuple(
             _shown(f"{_what_changed(name, of)}; excused in the settings: {self._excused[name]}")
             for name, of in finds.items()
@@ -776,6 +809,57 @@ class Asker:
                     finds[number] = settled = find.copy()
                     settled["answer"] = contents[path]
         writes["undeclared_use"]["finds"] = finds
+
+    def keep(
+        self,
+        object_root: pathlib.Path,
+        use: UndeclaredUse,
+        state_db: state.StateDB,
+        read: list[FileHashEntry],
+    ) -> None:
+        """Keep the record ``use`` of a result that was made just now (``used_records.keep``).
+        ``read`` is ``change``'s.
+
+        Where nobody watched its run, or a person vouches for it, the record says what the newest
+        one of this result says, as it is there now, without that of which nobody can tell. That one
+        alone could say for good that something changed. And one that says nothing would hide from
+        every checkout that gets it what the others say. A result with no other record gets none,
+        and neither does one where the engine cannot say what is there now (warned once): the others
+        stay as they are, which can cost a run that was not needed."""
+        try:
+            if use["unheard"] is None:
+                uses = used_records.read(object_root, use["result"])
+                if not uses:
+                    return
+                finds = self._as_now(uses[0]["finds"], state_db, read)
+                if finds is None:
+                    return
+                use = use.copy()
+                use["finds"] = finds
+                use["unheard"] = [used_records.NOBODY_WATCHED]
+            used_records.keep(object_root, use)
+        except OSError as error:
+            _logger.warning(_UNKEPT, exceptions.describe_error(error))
+
+    def _as_now(
+        self, finds: list[UndeclaredFind], state_db: state.StateDB, read: list[FileHashEntry]
+    ) -> list[UndeclaredFind] | None:
+        """``finds`` with what is there now, without those of which nobody can tell; None, with
+        one warning, where the engine fails to say."""
+        declared = self._learn()
+        compared = [find for find in finds if self._is_compared(find, declared)]
+        questions = [find["question"] for find in compared]
+        files = [os.path.join(self._root, one["file"]) for one in questions if "file" in one]
+        try:
+            contents = self._contents_now(state_db, read, files)
+            answers = _answers(self._root, questions, contents.__getitem__)
+        except Exception as error:  # noqa: BLE001 - a fault of the engine never fails a stage
+            warn_unasked(f"{type(error).__name__}: {error}")
+            return None
+        now = [find.copy() for find in compared]
+        for find, answer in zip(now, answers, strict=True):
+            find["answer"] = answer
+        return [find for find in now if find["answer"] is not None]
 
     def stage_starts(self) -> None:
         """A worker gets a stage: from here on it can write anywhere."""
@@ -819,18 +903,19 @@ class Asker:
         return answers
 
     def _contents_now(
-        self, state_db: state.StateDB, read: list[FileHashEntry], paths: list[str]
+        self, state_db: state.StateDB | None, read: list[FileHashEntry], paths: list[str]
     ) -> dict[str, str | None]:
         """The content of the file at each of ``paths`` now. ``read`` is ``change``'s. Decisions
         between which nothing of this run can have written share one look at a file
         (``_undisturbed``)."""
         at, own, theirs = self._undisturbed(), _Looks(), dict[str, _Looks]()
+        known_by = None if state_db is None else state_db.lmdb_path
         if at is not None:
             with self._sharing:
                 if self._shared.at != at:
                     self._shared = _Shared(at, {})
                 for path in dict.fromkeys(paths):
-                    looks = self._shared.looks.setdefault((state_db.lmdb_path, path), own)
+                    looks = self._shared.looks.setdefault((known_by, path), own)
                     if looks is not own:
                         theirs[path] = looks
         try:
@@ -846,7 +931,9 @@ class Asker:
         read.extend(one.unsaved for one in found.values() if one.unsaved is not None)
         return {path: one.hash for path, one in found.items()}
 
-    def _contents(self, state_db: state.StateDB, paths: Iterable[str]) -> dict[str, _Content]:
+    def _contents(
+        self, state_db: state.StateDB | None, paths: Iterable[str]
+    ) -> dict[str, _Content]:
         """Pivot's hash of the file at each of ``paths``, as of an input. A file is read only where
         neither ``state_db`` nor this command has a hash of it at its stat, also by another
         name."""
@@ -862,9 +949,9 @@ class Asker:
                 found[path] = _Content(None)
             else:
                 files[path] = file, now
-        saved = state_db.get_many(list(files.values()))
+        saved = {} if state_db is None else state_db.get_many(list(files.values()))
         for path, (file, now) in files.items():
-            content = saved[file]
+            content = saved.get(file)
             found[path] = (
                 self._read_content(file, now)
                 if content is None
@@ -946,9 +1033,10 @@ class Asker:
         return not find["carried"] or not (in_input or path in declared.inputs)
 
     def _is_ignored(self, find: UndeclaredFind) -> bool:
-        """Whether ``.pivotignore`` names it: a place in the project, so a relative one."""
+        """Whether ``.pivotignore`` names it: a place in the project."""
         path = _path_of(find["question"])
-        is_place = "variable" not in find["question"] and not os.path.isabs(path)
+        is_outside = os.path.isabs(path) or pathlib.Path(path).parts[:1] == ("..",)
+        is_place = "variable" not in find["question"] and not is_outside
         return is_place and self._ignored.is_ignored(path)
 
 

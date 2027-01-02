@@ -207,8 +207,7 @@ def _excuse_reason(value: object) -> object:
 
 def _excused_name_error(name: str, root: pathlib.Path | None) -> str | None:
     """Why ``name`` cannot be excused in the project at ``root``, None where it can. A path is
-    compared as it is written: Pivot names what lies below the root by its relative path, and
-    everything else by its absolute one (``undeclared.Asker``)."""
+    compared as it is written, with the absolute path of what a stage used (``undeclared.Asker``)."""
     if not os.path.isabs(name):
         if name and not any(sign in name for sign in "/.="):
             return None

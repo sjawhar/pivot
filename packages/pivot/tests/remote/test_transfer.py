@@ -38,12 +38,13 @@ if TYPE_CHECKING:
 
 
 def _helper_make_all_stages(*stage_names: str) -> dict[str, RegistryStageInfo]:
-    """Create minimal all_stages dict with only the fields get_target_hashes reads."""
+    """Create minimal all_stages dict with only the fields a push reads."""
     from pivot.registry import RegistryStageInfo
 
     return {
         name: RegistryStageInfo(  # pyright: ignore[reportCallIssue] - partial for test
             state_dir=None,
+            deps={},
             outs=[],
             input_paths={},
         )

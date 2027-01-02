@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import concurrent.futures
 import contextlib
 import ctypes
 import dataclasses
 import json
 import os
+import pathlib
 import platform
 import shutil
 import struct
@@ -18,15 +21,18 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import pytest
+from moto.moto_server import werkzeug_app
+from werkzeug import serving
 
-from pivot import undeclared
-from pivot.storage import cache, state
+from pivot import run_history, undeclared
+from pivot.remote import run_cache
+from pivot.storage import cache, state, used_records
 from pivot.types import ArtifactTag, UndeclaredFind, UndeclaredUse
 from tests import buckets, helpers
 
 if TYPE_CHECKING:
-    import pathlib
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Iterable
+    from wsgiref.types import StartResponse, WSGIEnvironment
 
     from pivot import registry
 
@@ -299,31 +305,6 @@ def test_name_that_no_record_can_hold_is_said_to_be_unknown(project: _Project) -
     project.repro()
     (unknown,) = (reason for reason in project.status()["one"]["unknown"] if "UTF-8" in reason)
     assert unknown.endswith("a\\udcff")
-
-
-def test_result_of_an_older_pivot_that_looked_through_a_link_runs_once_more(
-    project: _Project,
-) -> None:
-    """Its record lacks what is where the link leads, so nobody can tell whether that changed."""
-    (project.root / "link.txt").symlink_to("there.txt")
-    project.write_pipeline(_ONE_STAGE.format(used='str(os.path.exists("link.txt"))'))
-    project.repro()
-    key = state._UNDECLARED_PREFIX + b"p/one"
-    with (
-        state.StateDB(project.root / ".pivot") as db,
-        db._write_transaction(timeout=5) as transaction,
-    ):
-        record = json.loads(cast("bytes", transaction.get(key)))
-        finds = record["uses"][0]["finds"]
-        record["uses"][0]["finds"] = [
-            find for find in finds if find["question"] == {"link": "link.txt"}
-        ]
-        transaction.put(key, json.dumps({**record, "version": 2}).encode())
-
-    unknown = f"nobody can tell whether {_reason('link.txt')}"
-    assert project.status()["one"]["reason"] == unknown
-    assert project.repro() == {"one": unknown}
-    assert project.repro() == {}
 
 
 @pytest.mark.parametrize(
@@ -802,13 +783,13 @@ def test_link_of_a_declared_folder_turned_during_the_command_frees_the_old_place
     find = UndeclaredFind(
         question={"file": "old/b.txt"}, answer=content, carried=declared == "deps"
     )
-    use = UndeclaredUse(result="one", finds=[find], unheard=[])
+    use = UndeclaredUse(result="one", outputs=[], made="", finds=[find], unheard=[])
     with state.StateDB(project.root / ".pivot") as db:
         read.write_text("2")
-        assert asker.change([use], "one", db, []).changed is None, "another stage declares it"
+        assert asker.change([use], db, []).changed is None, "another stage declares it"
         place.unlink()
         place.symlink_to("../new", target_is_directory=True)
-        assert "old/b.txt changed" in str(asker.change([use], "one", db, []).changed)
+        assert "old/b.txt changed" in str(asker.change([use], db, []).changed)
 
 
 _B_GETS_WHAT_A_DECLARED = """
@@ -1397,16 +1378,22 @@ int main(void) {
 """
 
 
-@pytest.fixture
-def used_tool(project: _Project) -> _Project:
-    """A stage that read ``table.yaml`` with a program linked without the C library, which nobody
-    hears, run once. The table changed since."""
+def _static_tool(project: _Project) -> None:
+    """``tool``, a program that prints ``table.yaml``, linked without the C library: nobody hears
+    it."""
     source = project.write("tool.c", _TOOL)
     made = subprocess.run(
         ["cc", "-static", "-o", str(project.root / "tool"), str(source)], capture_output=True
     )
     if made.returncode != 0:
         pytest.skip("no C compiler with a static C library")
+
+
+@pytest.fixture
+def used_tool(project: _Project) -> _Project:
+    """A stage that read ``table.yaml`` with a program linked without the C library, which nobody
+    hears, run once. The table changed since."""
+    _static_tool(project)
     project.write("table.yaml", "1")
     project.write_pipeline(_ONE_STAGE.format(used='subprocess.check_output("./tool", text=True)'))
     project.repro()
@@ -1503,6 +1490,14 @@ def test_each_way_to_keep_a_result_says_that_not_all_is_known(used_tool: _Projec
 # ------------------------------------------------------------------------------------------------
 
 
+def _records(cache_dir: pathlib.Path) -> dict[str, list[UndeclaredUse]]:
+    """The records that the cache at ``cache_dir`` keeps, by result, each newest first, as Pivot
+    reads them (``used_records.read``)."""
+    folders = sorted((cache_dir / used_records.USED_DIR).glob("??/*"))
+    results = [folder.parent.name + folder.name for folder in folders]
+    return {result: used_records.read(cache_dir / "files", result) for result in results}
+
+
 def test_stage_that_uses_what_it_declares_leaves_an_empty_record(project: _Project) -> None:
     """What pivot hashed as an input is not digested a second time, for a record or a question.
     The record says that somebody watched, and what numpy does as it is loaded is not in it."""
@@ -1525,19 +1520,33 @@ with Pipeline("p") as pipeline:
 """)
     assert set(project.repro()) == {"one"}
 
-    with state.StateDB(project.root / ".pivot") as db:
-        (use,) = db.get_undeclared_uses("p/one")
+    ((use,),) = _records(project.root / ".pivot" / "cache").values()
     assert (use["finds"], use["unheard"]) == ([], [])
     shown = project.status()["one"]
     assert (shown["reason"], "unknown" in shown) == ("unchanged", False)
 
 
-def test_clone_keeps_every_stage(used_table: _Project, tmp_path: pathlib.Path) -> None:
+def test_clone_with_the_cache_runs_the_stage_whose_file_changed(
+    used_table: _Project, tmp_path: pathlib.Path
+) -> None:
+    """The record lies in the cache, and the clone has its copy."""
     clone = _Project(tmp_path / "clone", used_table.home)
     shutil.copytree(used_table.root, clone.root, ignore=shutil.ignore_patterns("state.lmdb"))
     clone.write("table.yaml", "2")
 
-    assert clone.repro() == {}, "the record stays where the stage ran"
+    assert clone.repro() == {"one": _reason("table.yaml")}
+    assert clone.repro() == {}
+
+
+def test_clone_without_the_records_of_the_cache_keeps_every_stage(
+    used_table: _Project, tmp_path: pathlib.Path
+) -> None:
+    clone = _Project(tmp_path / "clone", used_table.home)
+    left_behind = shutil.ignore_patterns("state.lmdb", used_records.USED_DIR)
+    shutil.copytree(used_table.root, clone.root, ignore=left_behind)
+    clone.write("table.yaml", "2")
+
+    assert clone.repro() == {}, "nothing here says what the result used"
     assert clone.status()["one"]["unknown"] == list(undeclared.NO_RECORD.unknown)
 
 
@@ -1568,6 +1577,470 @@ def test_clone_that_needs_a_pull_passes_and_says_that_not_all_is_known(
     assert f"For 1 passed stage {_NOT_KNOWN}:\n    1: {why[0]}\n" in said
 
 
+# ------------------------------------------------------------------------------------------------
+# The record goes where the result goes
+# ------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def pushed_from(used_table: _Project, moto_services: dict[str, str]) -> _Project:
+    """``used_table`` with an empty remote."""
+    remote = buckets.s3_bucket(moto_services["s3"]).remote
+    used_table.env.update(remote.env)
+    used_table.pivot("config", "set", "remotes.origin", remote.url)
+    return used_table
+
+
+def _empty_checkout(project: _Project, root: pathlib.Path) -> _Project:
+    """Another checkout of ``project``, with its sources and lock files and nothing else."""
+    made = _Project(root, project.home, project.env)
+    left_behind = shutil.ignore_patterns("state.lmdb", "cache")
+    shutil.copytree(project.root, made.root, ignore=left_behind)
+    for path in _outputs(made):
+        path.unlink()
+    return made
+
+
+# How S3 answers a request that it refuses
+_ACCESS_DENIED = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n'
+    b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
+)
+
+
+@dataclasses.dataclass
+class _Remote:
+    """A fresh bucket of moto behind a server of the test's own, which keeps the method and path
+    of each request (``sent``), and refuses with 403 each whose method ``refused`` names with a
+    piece of its path."""
+
+    bucket: buckets.S3Bucket
+    sent: list[tuple[str, str]]
+    refused: set[tuple[str, str]]
+
+    def objects(self, under: str) -> dict[str, bytes]:
+        """Each object whose key begins with ``under`` in the remote's prefix, by its key."""
+        client, name = self.bucket.client, self.bucket.name
+        listed = client.list_objects_v2(Bucket=name, Prefix=f"cache/{under}")
+        found = [item["Key"] for item in listed.get("Contents", [])]
+        return {key: client.get_object(Bucket=name, Key=key)["Body"].read() for key in found}
+
+    def asked(self, piece: str, since: int = 0, until: int | None = None) -> list[str]:
+        """The method of each request of ``sent[since:until]`` whose path holds ``piece``."""
+        return [method for method, path in self.sent[since:until] if piece in path]
+
+
+def _drained(environ: WSGIEnvironment) -> None:
+    """Read the body of the request, so that the connection can take the next one."""
+    body = environ["wsgi.input"]
+    if environ.get("wsgi.input_terminated"):
+        body.read()
+    else:
+        body.read(int(environ.get("CONTENT_LENGTH") or 0))
+
+
+@pytest.fixture
+def remote() -> Generator[_Remote]:
+    sent, refused = list[tuple[str, str]](), set[tuple[str, str]]()
+    moto = werkzeug_app.DomainDispatcherApplication(werkzeug_app.create_backend_app)
+
+    def app(environ: WSGIEnvironment, start_response: StartResponse) -> Iterable[bytes]:
+        method, path = environ["REQUEST_METHOD"], environ["PATH_INFO"]
+        sent.append((method, path))
+        if not any(method == by and piece in path for by, piece in refused):
+            return moto(environ, start_response)
+        _drained(environ)
+        start_response("403 Forbidden", [("Content-Type", "application/xml")])
+        return [_ACCESS_DENIED]
+
+    server = serving.make_server("127.0.0.1", 0, app, threaded=True)
+    serves = threading.Thread(target=server.serve_forever, daemon=True)
+    serves.start()
+    try:
+        yield _Remote(buckets.s3_bucket(f"http://127.0.0.1:{server.server_port}"), sent, refused)
+    finally:
+        server.shutdown()
+        serves.join()
+
+
+def _to_remote(project: _Project, remote: _Remote) -> None:
+    """Make ``remote`` the project's remote ``origin``."""
+    project.env.update(remote.bucket.remote.env)
+    project.pivot("config", "set", "remotes.origin", remote.bucket.remote.url)
+
+
+@pytest.mark.parametrize("targets", [(), ("one",)], ids=["everything", "a-stage"])
+def test_pulled_result_brings_what_its_run_used(
+    pushed_from: _Project, tmp_path: pathlib.Path, targets: tuple[str, ...]
+) -> None:
+    pushed_from.pivot("push", *targets)
+    clone = _empty_checkout(pushed_from, tmp_path / "clone")
+    clone.pivot("pull", *targets)
+
+    assert clone.repro() == {}
+    assert "unknown" not in clone.status()["one"], "all that its run used is known here"
+    clone.write("table.yaml", "2")
+    assert clone.repro() == {"one": _reason("table.yaml")}
+
+
+# p/cut is mapped over p/plan's directory, and each instance reads table.yaml undeclared
+_MAPPED_READS_TABLE = """
+from typing import Annotated
+
+from pivot import directory
+
+
+@stage
+def plan() -> Annotated[dict[str, str], directory]:
+    return {"a.txt": "a", "b.txt": "b"}
+
+
+@stage
+def cut(entry: str) -> str:
+    return entry + open("table.yaml").read()
+
+
+with Pipeline("p") as pipeline:
+    cut(pipeline.map(plan()))
+"""
+
+
+@pytest.mark.parametrize("command", ["pull", "fetch"])
+def test_instances_of_a_mapped_stage_bring_what_their_runs_used_without_targets(
+    project: _Project, remote: _Remote, tmp_path: pathlib.Path, command: str
+) -> None:
+    """A push and then a pull or fetch, with no targets: each instance's records travel too,
+    though the pipeline names an instance only once expanded."""
+    project.write("table.yaml", "1")
+    project.write_pipeline(_MAPPED_READS_TABLE)
+    assert len(project.repro()) == 3
+    made = _records(project.root / ".pivot" / "cache")
+    assert len(made) >= 2, "each instance's record"
+    _to_remote(project, remote)
+    project.pivot("push")
+    clone = _empty_checkout(project, tmp_path / "clone")
+
+    clone.pivot(command)
+
+    assert _records(clone.root / ".pivot" / "cache") == made
+
+
+@pytest.mark.parametrize("command", ["pull", "fetch", "push"])
+def test_mapped_stage_that_waits_for_its_producer_is_named_as_its_records_stay_behind(
+    project: _Project, remote: _Remote, tmp_path: pathlib.Path, command: str
+) -> None:
+    project.write("table.yaml", "1")
+    project.write_pipeline(_MAPPED_READS_TABLE)
+    assert len(project.repro()) == 3
+    _to_remote(project, remote)
+    project.pivot("push")
+    clone = _empty_checkout(project, tmp_path / "clone")
+    clone.write_pipeline(_MAPPED_READS_TABLE.replace('"b.txt": "b"', '"b.txt": "c"'))
+
+    done = clone.pivot(command)
+
+    assert "'p/cut' cannot expand" in done.stderr
+    assert "records of what their runs used" in done.stderr
+
+
+def test_result_of_the_remote_run_cache_brings_what_its_run_used(
+    pushed_from: _Project, tmp_path: pathlib.Path
+) -> None:
+    pushed_from.repro("--push")
+    clones = [_empty_checkout(pushed_from, tmp_path / name) for name in ("same", "changed")]
+    for clone in clones:
+        shutil.rmtree(clone.root / ".pivot" / "stages")
+    same, changed = clones
+    changed.write("table.yaml", "2")
+
+    assert same.repro("--remote-run-cache") == {}
+    assert "unknown" not in same.status()["one"]
+    assert changed.repro("--remote-run-cache") == {"one": _reason("table.yaml")}
+
+
+def test_checkouts_that_share_a_cache_share_what_a_run_used(
+    used_table: _Project, tmp_path: pathlib.Path
+) -> None:
+    cache_dir = tmp_path / "shared"
+    used_table.pivot("config", "set", "cache.dir", str(cache_dir))
+    used_table.repro("--force")
+    other = _empty_checkout(used_table, tmp_path / "other")
+
+    assert other.repro() == {}
+    other.write("table.yaml", "2")
+    assert other.repro() == {"one": _reason("table.yaml")}
+
+
+@pytest.fixture
+def apart() -> Generator[pathlib.Path]:
+    """A folder that is not in pytest's own, which lies where each name is taken for another one in
+    each session."""
+    with tempfile.TemporaryDirectory(prefix=".apart-", dir=pathlib.Path(__file__).parent) as folder:
+        yield pathlib.Path(folder)
+
+
+def test_place_beside_the_project_is_asked_of_each_checkout(
+    project: _Project, apart: pathlib.Path
+) -> None:
+    """It lies in the git checkout of the project, so another checkout has its own."""
+    project.env["PYTHONPATH"] = None  # the suite puts this folder there, as if it were installed
+    first, second = apart / "first", apart / "second"
+    first.mkdir()
+    shutil.move(project.root / ".git", first / ".git")
+    project.root = pathlib.Path(shutil.move(project.root, first / "project"))
+    (first / "table.yaml").write_text("1")
+    (first / "tables").mkdir()
+    project.write_pipeline("""
+@stage
+def one(a: str) -> str:
+    return a + open("../table.yaml").read() + str(os.listdir("../tables"))
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+""")
+    assert set(project.repro()) == {"one"}
+    shutil.copytree(first, second, ignore=shutil.ignore_patterns("state.lmdb"))
+    other = _Project(second / "project", project.home, project.env)
+
+    (first / "table.yaml").write_text("2")
+    assert other.repro() == {}
+    (second / "table.yaml").write_text("2")
+    assert other.repro() == {"one": _reason("../table.yaml")}
+    (second / "tables" / "new.txt").touch()
+    assert other.repro() == {"one": _reason("../tables")}
+
+
+@pytest.mark.parametrize("heard", ["everything", "not-everything"])
+def test_checkouts_that_differ_in_what_a_run_used_do_not_run_it_in_turns(
+    project: _Project, tmp_path: pathlib.Path, heard: str
+) -> None:
+    """Each of them has the record of its own run, also where something else was not heard."""
+    unheard = {"everything": "", "not-everything": "    dict(os.environ)\n"}[heard]
+    project.write_pipeline(
+        _ONE_STAGE.format(used='str(len(os.environ["LEVEL"]))').replace(
+            "    return", f"{unheard}    return"
+        )
+    )
+    project.pivot("config", "set", "cache.dir", str(tmp_path / "shared"))
+    project.env["LEVEL"] = "1"
+    project.repro()
+    other = _empty_checkout(project, tmp_path / "other")
+    other.env = {**project.env, "LEVEL": "2"}
+    assert other.repro() == {"one": _reason("the environment variable LEVEL")}
+
+    for _turn in range(2):
+        assert project.repro() == {}
+        assert other.repro() == {}
+    other.env["LEVEL"] = "3"
+    assert other.repro() == {"one": _reason("the environment variable LEVEL")}
+
+
+_NEEDS_A_HOME = """
+import places
+import reports
+
+
+@stage
+def names_the_folder(a: str) -> str:
+    import places
+
+    return a + places.FOLDER[:0]
+
+
+@stage
+def names_a_report(a: str) -> str:
+    import reports
+
+    return a + reports.label()
+
+
+with Pipeline("p") as pipeline:
+    for work in (names_the_folder, names_a_report):
+        work(pipeline.input("a.txt"))
+"""
+
+
+@pytest.mark.parametrize("name", ["HOME", "XDG_STATE_HOME"])
+def test_another_home_directory_runs_the_stages_that_get_at_what_an_import_made_of_it(
+    project: _Project, tmp_path: pathlib.Path, name: str
+) -> None:
+    """Every stage of a project can import such a module, by way of others, and use nothing of it."""
+    project.write("places.py", f"import os\n\nFOLDER = os.environ[{name!r}] + '/reports'\n")
+    project.write("reports.py", "import places\n\n\ndef label() -> str:\n    return 'x'\n")
+    project.write_pipeline(_NEEDS_A_HOME)
+    project.pivot("config", "set", "cache.dir", str(tmp_path / "shared"))
+    project.env["XDG_STATE_HOME"] = str(tmp_path / "state")
+    assert project.repro().keys() == {"names_the_folder", "names_a_report"}
+    other = _empty_checkout(project, tmp_path / "other")
+    assert other.repro() == {}, "the same home"
+
+    there = _empty_checkout(project, tmp_path / "there")
+    there.home = tmp_path / "another-home"
+    there.home.mkdir()
+    there.env = {**project.env, "XDG_STATE_HOME": str(there.home / "state")}
+
+    assert there.repro() == {"names_the_folder": "Code changed"}, "its value is another one"
+    unknown = there.status()["names_a_report"]["unknown"]
+    (why,) = [one for one in unknown if one.startswith(f"the environment variable {name} changed")]
+    assert "only the import of places" in why
+
+
+def test_variable_changed_after_a_pull_runs_the_stage_and_is_named(
+    project: _Project, remote: _Remote, tmp_path: pathlib.Path
+) -> None:
+    project.write_pipeline(_ONE_STAGE.format(used='os.environ.get("LEVEL", "")'))
+    _to_remote(project, remote)
+    project.repro()
+    project.pivot("push")
+    clone = _empty_checkout(project, tmp_path / "clone")
+    clone.pivot("pull")
+
+    assert clone.repro() == {}
+    clone.env["LEVEL"] = "2"
+    assert clone.repro() == {"one": _reason("the environment variable LEVEL")}
+
+
+_WAITS_FOR_THE_OTHER_CHECKOUT = """
+import time
+
+
+@stage
+def one(a: str) -> str:
+    own = open("table.yaml").read()
+    came = pathlib.Path(tempfile.gettempdir(), "came")
+    came.mkdir(exist_ok=True)
+    (came / own).touch()
+    latest = time.monotonic() + 60
+    while len(os.listdir(came)) < 2 and time.monotonic() < latest:
+        time.sleep(0.05)
+    pathlib.Path(tempfile.gettempdir(), f"{own} waited {time.monotonic() >= latest}").touch()
+    return a
+
+
+with Pipeline("p") as pipeline:
+    one(pipeline.input("a.txt"))
+"""
+
+
+def test_two_checkouts_that_run_at_once_on_one_cache_each_keep_their_result(
+    project: _Project, tmp_path: pathlib.Path
+) -> None:
+    """Each run read another table and made the same bytes: one result, with a record of each."""
+    signs = project.home / "signs"
+    signs.mkdir()
+    project.env["TMPDIR"] = str(signs)
+    project.pivot("config", "set", "cache.dir", str(tmp_path / "shared"))
+    project.write("table.yaml", "1")
+    project.write_pipeline(_WAITS_FOR_THE_OTHER_CHECKOUT)
+    other = _empty_checkout(project, tmp_path / "other")
+    other.write("table.yaml", "2")
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        ran = list(pool.map(_Project.repro, [project, other]))
+    assert [set(one) for one in ran] == [{"one"}, {"one"}]
+    assert {"1 waited False", "2 waited False"} <= set(os.listdir(signs)), "each saw the other run"
+    (records,) = _records(tmp_path / "shared").values()
+    assert len({json.dumps(record["finds"]) for record in records}) == 2, "a record of each run"
+
+    assert project.repro() == {}
+    assert other.repro() == {}
+
+
+_SENDERS = ("repro --push", "push", "pull", "repro --remote-run-cache")
+
+
+@pytest.mark.parametrize(
+    ("kept", "watch"),
+    [(False, False), (True, False), (True, True)],
+    ids=["off", "off-after-a-run-with-it-on", "on-as-control"],
+)
+def test_setting_off_sends_and_asks_for_no_record(
+    project: _Project, remote: _Remote, tmp_path: pathlib.Path, kept: bool, watch: bool
+) -> None:
+    """``kept``: a run with the setting on kept a record of the result in the cache before."""
+    _to_remote(project, remote)
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
+    if kept:
+        project.pivot("config", "set", "core.watch_undeclared", "true")
+        assert set(project.repro()) == {"one"}
+    project.pivot("config", "set", "core.watch_undeclared", str(watch).lower())
+    marks = [len(remote.sent)]
+    assert set(project.repro("--push", "--force")) == {"one"}
+    marks.append(len(remote.sent))
+    project.pivot("push")
+    marks.append(len(remote.sent))
+    pulled = _empty_checkout(project, tmp_path / "pulled")
+    pulled.pivot("pull")
+    marks.append(len(remote.sent))
+    restored = _empty_checkout(project, tmp_path / "restored")
+    shutil.rmtree(restored.root / ".pivot" / "stages")
+    assert restored.repro("--remote-run-cache") == {}
+    marks.append(len(remote.sent))
+
+    # The result of each row, as the read of a row names it
+    rows = {key: run_cache.parse_row(body) for key, body in remote.objects("ac/").items()}
+    (result,) = [
+        used_records.result_key(
+            run_history.local_run_cache_key(key.rsplit("/", 1)[1].removesuffix(".json")),
+            {output["path"]: output["hash"] for output in row["output_hashes"]},
+        )
+        for key, row in rows.items()
+        if not isinstance(row, run_cache.RowMiss)
+    ]
+    spans = list(zip(_SENDERS, marks, marks[1:], strict=False))
+    assert all(until > since for _, since, until in spans), "the server saw each command"
+    asked = {sender: bool(remote.asked(result, since, until)) for sender, since, until in spans}
+    assert asked == dict.fromkeys(_SENDERS, watch)
+    checkouts = (project, pulled, restored)
+    folders = [one.root / ".pivot" / "cache" / used_records.USED_DIR for one in checkouts]
+    assert [folder.exists() for folder in folders] == [kept or watch, watch, watch]
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+def test_failed_request_for_a_record_fails_push_and_names_the_stage(
+    used_table: _Project, remote: _Remote, method: str
+) -> None:
+    _to_remote(used_table, remote)
+    (result,) = _records(used_table.root / ".pivot" / "cache")
+    remote.refused.add((method, result))
+
+    done = used_table.pivot("push", exit_code=None)
+    assert method in remote.asked(result), "the remote refused the request"
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert "what the run of p/one used" in done.stdout + done.stderr
+
+
+def test_failed_read_of_a_record_fails_pull_and_names_the_stage(
+    used_table: _Project, remote: _Remote, tmp_path: pathlib.Path
+) -> None:
+    _to_remote(used_table, remote)
+    used_table.pivot("push")
+    (result,) = _records(used_table.root / ".pivot" / "cache")
+    clone = _empty_checkout(used_table, tmp_path / "clone")
+    remote.refused.add(("GET", result))
+
+    done = clone.pivot("pull", exit_code=None)
+    assert "GET" in remote.asked(result), "the remote refused the request"
+    assert done.returncode != 0, done.stdout + done.stderr
+    assert "what the run of p/one used" in done.stdout + done.stderr
+
+
+def test_failed_read_of_a_record_makes_its_row_a_miss_and_the_stage_runs(
+    used_table: _Project, remote: _Remote, tmp_path: pathlib.Path
+) -> None:
+    _to_remote(used_table, remote)
+    used_table.pivot("push", "--remote-run-cache")
+    (result,) = _records(used_table.root / ".pivot" / "cache")
+    clone = _empty_checkout(used_table, tmp_path / "clone")
+    shutil.rmtree(clone.root / ".pivot" / "stages")
+    remote.refused.add(("GET", result))
+
+    assert set(clone.repro("--remote-run-cache")) == {"one"}
+    assert "GET" in remote.asked(result), "the remote refused the request"
+
+
 def test_no_commit_leaves_no_record(project: _Project) -> None:
     project.write("table.yaml", "1")
     project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
@@ -1578,15 +2051,236 @@ def test_no_commit_leaves_no_record(project: _Project) -> None:
     assert project.repro() == {}
 
 
-def test_run_with_the_setting_off_removes_the_record(used_table: _Project) -> None:
+def test_run_with_the_setting_off_leaves_the_record(used_table: _Project) -> None:
     used_table.pivot("config", "set", "core.watch_undeclared", "false")
     used_table.write("table.yaml", "2")
     assert used_table.repro() == {}, "nothing is asked"
-    used_table.repro("--force")
+    used_table.write("table.yaml", "1")
+    assert set(used_table.repro("--force")) == {"one"}, "it makes the same result again"
 
     used_table.pivot("config", "set", "core.watch_undeclared", "true")
     used_table.write("table.yaml", "3")
-    assert used_table.repro() == {}, "nobody watched the run that made this result"
+    assert used_table.repro() == {"one": _reason("table.yaml")}
+    assert used_table.repro() == {}
+
+
+# ------------------------------------------------------------------------------------------------
+# A result that a person vouched for in another checkout
+# ------------------------------------------------------------------------------------------------
+
+# What checkout A has first, what checkout B has as it vouches, and what A has then
+_VALUES = ("made-up-value-one", "made-up-value-two", "made-up-value-three")
+
+
+def _table(project: _Project, value: str) -> None:
+    project.write("table.yaml", value)
+
+
+def _level(project: _Project, value: str) -> None:
+    project.env["LEVEL"] = value
+
+
+def _beside(project: _Project, root: pathlib.Path) -> _Project:
+    """Another checkout of ``project``, with its outputs and an environment of its own, and
+    without its state and its cache in ``.pivot``."""
+    made = _Project(root, project.home, dict(project.env))
+    shutil.copytree(project.root, made.root, ignore=shutil.ignore_patterns("state.lmdb", "cache"))
+    return made
+
+
+def _answers(use: UndeclaredUse) -> dict[str, object]:
+    return {json.dumps(find["question"]): find["answer"] for find in use["finds"]}
+
+
+@pytest.mark.parametrize(
+    ("used", "set_to", "name"),
+    [
+        pytest.param('open("table.yaml").read()', _table, "table.yaml", id="a-file"),
+        pytest.param(
+            'os.environ.get("LEVEL", "")[:0]',
+            _level,
+            "the environment variable LEVEL",
+            id="a-variable",
+        ),
+    ],
+)
+def test_result_vouched_for_in_another_checkout_of_the_cache_runs_where_it_changed(
+    project: _Project,
+    tmp_path: pathlib.Path,
+    used: str,
+    set_to: Callable[[_Project, str], None],
+    name: str,
+) -> None:
+    """B vouches for A's result with another value (``pivot commit``). Its record asks A's
+    questions, with B's answers: so it keeps the result in B, and tells A of no change."""
+    shared = tmp_path / "shared"
+    project.pivot("config", "set", "cache.dir", str(shared))
+    set_to(project, _VALUES[0])
+    project.write_pipeline(_ONE_STAGE.format(used=used))
+    assert set(project.repro()) == {"one"}
+    other = _beside(project, tmp_path / "other")
+    set_to(other, _VALUES[1])
+    other.pivot("commit", "p/one")
+
+    (records,) = _records(shared).values()
+    vouched, made = records
+    assert vouched["unheard"] == [used_records.NOBODY_WATCHED]
+    assert _answers(vouched).keys() == _answers(made).keys(), "the questions of A's record"
+    assert _answers(vouched) != _answers(made), "with B's answers"
+    below = shared / used_records.USED_DIR
+    kept = {str(path): path.read_bytes() for path in below.rglob("*") if path.is_file()}
+    assert [_holding(kept, value) for value in _VALUES] == [[], [], []], "digests alone"
+
+    assert other.repro() == {}, "B's own record"
+    assert other.status()["one"]["unknown"] == [used_records.NOBODY_WATCHED]
+    assert project.repro() == {}, "A's own record heard everything"
+    set_to(project, _VALUES[2])
+    assert project.repro() == {"one": _reason(name)}
+
+
+def test_result_vouched_for_in_another_checkout_comes_with_a_pull_and_runs_where_it_changed(
+    project: _Project, remote: _Remote, tmp_path: pathlib.Path
+) -> None:
+    """As ``test_result_vouched_for_in_another_checkout_of_the_cache_runs_where_it_changed``, with
+    a cache of each checkout and a remote between them."""
+    _to_remote(project, remote)
+    _table(project, _VALUES[0])
+    project.write_pipeline(_ONE_STAGE.format(used='open("table.yaml").read()'))
+    assert set(project.repro()) == {"one"}
+    project.pivot("push")
+    other = _beside(project, tmp_path / "other")
+    other.pivot("pull")
+    _table(other, _VALUES[1])
+    other.pivot("commit", "p/one")
+    other.pivot("push")
+    project.pivot("pull")
+
+    assert other.repro() == {}, "B's own record"
+    assert other.status()["one"]["unknown"] == [used_records.NOBODY_WATCHED]
+    assert project.repro() == {}, "A's own record heard everything"
+    _table(project, _VALUES[2])
+    assert project.repro() == {"one": _reason("table.yaml")}
+
+
+# ------------------------------------------------------------------------------------------------
+# No value of a variable goes into a record
+# ------------------------------------------------------------------------------------------------
+
+# Made up for these tests: a variable that the stage asks for, and one that nobody asks for
+_TOKEN = ("SERVICE_TOKEN", "made-up-token-of-a-test-0f1e2d3c")
+_UNASKED = ("MADE_UP_UNASKED_VARIABLE", "made-up-value-that-nobody-asks-for-9a8b")
+_ON_A_COMMAND_LINE = (
+    'subprocess.run(["./tool", "--token=" + os.environ["SERVICE_TOKEN"]], capture_output=True,'
+    " text=True).stdout"
+)
+
+
+def _script_tool(project: _Project) -> None:
+    """``tool``, a script that prints ``table.yaml``: its shell is heard."""
+    project.write("tool", "#!/bin/sh\ncat table.yaml\n").chmod(0o755)
+
+
+def _files(files: dict[str, str]) -> Callable[[_Project], object]:
+    return lambda project: [project.write(path, text) for path, text in files.items()]
+
+
+def _forms(value: str) -> list[bytes]:
+    """``value`` as it is, in base64 and in hex."""
+    plain = value.encode()
+    return [plain, base64.b64encode(plain), plain.hex().encode()]
+
+
+def _holding(kept: dict[str, bytes], value: str) -> list[str]:
+    """The name of each of ``kept`` whose bytes hold ``value`` in one of its ``_forms``."""
+    forms = _forms(value)
+    return sorted(name for name, body in kept.items() if any(form in body for form in forms))
+
+
+def _kept_records(project: _Project, remote: _Remote) -> dict[str, bytes]:
+    """Each file below the cache's folder of records and each object below the remote's ``ac/``,
+    by its path or key."""
+    below = project.root / ".pivot" / "cache" / used_records.USED_DIR
+    files = {str(path): path.read_bytes() for path in below.rglob("*") if path.is_file()}
+    return files | remote.objects("ac/")
+
+
+def _planted(project: _Project, remote: _Remote) -> list[str]:
+    """A record in the cache and one on the remote for each of ``_forms`` of the token, under the
+    name of the variable that nobody asks for. Returns their paths and keys."""
+    folder = project.root / ".pivot" / "cache" / used_records.USED_DIR / "ff" / ("f" * 62)
+    folder.mkdir(parents=True)
+    planted = list[str]()
+    for number, form in enumerate(_forms(_TOKEN[1])):
+        find = UndeclaredFind(
+            question={"variable": _UNASKED[0]}, answer=form.decode(), carried=False
+        )
+        use = UndeclaredUse(result="f" * 64, outputs=[], made="", finds=[find], unheard=[])
+        body = used_records.to_bytes([use])
+        (folder / f"{number}.json").write_bytes(body)
+        key = f"cache/ac/planted/{number}.json"
+        remote.bucket.client.put_object(Bucket=remote.bucket.name, Key=key, Body=body)
+        planted += [str(folder / f"{number}.json"), key]
+    return sorted(planted)
+
+
+def _unplanted(project: _Project, remote: _Remote) -> None:
+    """Remove what ``_planted`` put in place."""
+    shutil.rmtree(project.root / ".pivot" / "cache" / used_records.USED_DIR / "ff")
+    for number in range(len(_forms(_TOKEN[1]))):
+        key = f"cache/ac/planted/{number}.json"
+        remote.bucket.client.delete_object(Bucket=remote.bucket.name, Key=key)
+
+
+@pytest.mark.parametrize(
+    ("used", "prepare", "named"),
+    [
+        pytest.param('os.environ["SERVICE_TOKEN"][:0]', _files({}), [_TOKEN[0]], id="by-its-name"),
+        pytest.param("str(len(dict(os.environ)))[:0]", _files({}), [], id="all-at-once"),
+        pytest.param(
+            'subprocess.check_output(["sh", "token.sh"], text=True)',
+            _files({"token.sh": 'test -n "$SERVICE_TOKEN" && echo given'}),
+            [_TOKEN[0]],
+            id="in-a-script",
+        ),
+        pytest.param(_ON_A_COMMAND_LINE, _script_tool, [_TOKEN[0]], id="on-a-command-line"),
+        pytest.param(
+            _ON_A_COMMAND_LINE,
+            _static_tool,
+            [_TOKEN[0]],
+            id="on-the-command-line-of-a-program-nobody-hears",
+        ),
+    ],
+)
+def test_record_in_the_cache_and_on_the_remote_holds_no_value_of_a_variable(
+    project: _Project,
+    remote: _Remote,
+    used: str,
+    prepare: Callable[[_Project], object],
+    named: list[str],
+) -> None:
+    """It names the variables that the stage's code or script asked for, and holds no value."""
+    prepare(project)
+    project.write("table.yaml", "1")
+    project.write_pipeline(_ONE_STAGE.format(used=used))
+    project.env.update(dict([_TOKEN, _UNASKED]))
+    _to_remote(project, remote)
+    assert set(project.repro("--push")) == {"one"}
+    project.pivot("push")
+
+    planted = _planted(project, remote)
+    with_planted = _kept_records(project, remote)
+    assert _holding(with_planted, _TOKEN[1]) == planted, "the search finds each form"
+    assert _holding(with_planted, _UNASKED[0]) == planted, "the search finds the name"
+    _unplanted(project, remote)
+
+    kept = _kept_records(project, remote)
+    ((result, (use,)),) = _records(project.root / ".pivot" / "cache").items()
+    assert len([name for name in kept if result[2:] in name]) == 2, "the record here and there"
+    assert _holding(kept, _TOKEN[1]) == []
+    assert _holding(kept, _UNASKED[1]) == []
+    assert _holding(kept, _UNASKED[0]) == [], "never the whole environment"
+    questions = [find["question"] for find in use["finds"]]
+    assert [question["variable"] for question in questions if "variable" in question] == named
 
 
 # ------------------------------------------------------------------------------------------------

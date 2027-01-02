@@ -216,6 +216,7 @@ pivot checkout --only-missing
 | Cache files and directory listing objects (`<state dir>/cache/files/`) | Yes | No (`.gitignore`) |
 | Lock files and directory listings (`<state dir>/stages/**/*.lock`, `<state dir>/stages/**/*.listing`) | No | Yes (commit both) |
 | Run-cache rows (`<prefix>/ac/<stage>/<run key>.json` on the remote, `runcache:` entries in `<state dir>/state.lmdb` locally) | Only with `--remote-run-cache` or `pivot repro --push` ([Sharing Run-Cache Rows](#sharing-run-cache-rows)) | No |
+| What the runs that made a result used without declaring it (`<prefix>/ac/<stage>/<result key>.json` on the remote, `<state dir>/cache/used/` locally) | With `core.watch_undeclared` on (below) | No |
 | Config (`.pivot/config.yaml`) | No | Yes (commit this) |
 
 `<state dir>` is `core.state_dir`, which defaults to `.pivot`.
@@ -228,6 +229,27 @@ machines know what to pull.
 Pushing and pulling a target transfer the same files: the ones `pivot checkout` of that target restores, plus the objects a stage read with `pivot.read_by_hash` (its lock lists them under `reads`). A mapped stage instance also carries the producer listing a clone needs to expand it; fetch and pull get that listing only for the mapped stages the targets name, count it in their summary, and fail naming it when the remote lacks it. Pulling a stage does not fetch the outputs of the stages upstream of it or its inputs tracked with `pivot track`: checkout does not need them, but without them a later `pivot repro` recomputes those upstream stages, or stops naming a tracked input that is missing. Name them as targets too, or run an untargeted `pivot pull`, which fetches every file the committed `.pvt` files and stage locks reference, read without loading the pipelines: each lock's outputs and `reads` (an instance of a mapped stage included, whether or not it can expand now), and, for each lock this pivot can read, the outputs its stage's lock records at git HEAD. A file on the remote that nothing references any more, such as an output a later run superseded, is not fetched, and no command downloads the whole remote. An untargeted pull asks only for the referenced files the remote lists: one the remote lacks is no transfer failure, and checkout then names what it could not restore and exits 1, so `pivot pull || true` in CI still restores everything the remote holds. No pull fetches raw inputs committed to git (`data/raw/...`), metric outputs (git carries both), or files brought in with `pivot import`: those come from the source repo's remote, and `pivot update` refreshes them.
 
 A target that is not a stage, stage output or tracked path fails, naming it. A push that cannot send a file the remote lacks, because the local cache no longer holds it, fails and names the file's hash. `pivot status --remote` counts the files an untargeted push would upload and the files an untargeted pull would download, as `pivot pull --dry-run` counts them.
+
+With `core.watch_undeclared` on, the record of what the runs that made a result used without
+declaring it ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare))
+goes with the result. `pivot push` sends the records that the cache has of the result each
+pushed stage's lock records, and `pivot repro --push` those of each stage it pushes; where
+either sends a stage's row, its records go before it. `pivot pull` and `pivot fetch` bring the
+remote's records of the result each pulled stage's lock records into the cache, and a row read
+under `--remote-run-cache` brings those of the row's result (a prediction writes them nowhere).
+The remote keeps one object for each result, with its five newest records, fewer where they
+would not fit in 16 MiB; a result whose newest record alone does not fit fails the push. A push reads that
+object, adds the cache's records and writes it only while it is still the version it read (S3
+`If-Match` on its ETag, GCS `ifGenerationMatch` on its generation); an object that another writer
+changes before each of ten attempts fails the push. A record request that fails fails `pivot
+push`, `pivot pull` and `pivot fetch` (exit 1), naming the stage (`Cannot fetch what the run of
+p/first used: …`), and a pull then checks out nothing. Under `pivot repro --push` and `pivot push
+--remote-run-cache` it fails that stage's push, and no row of it is sent. Under `pivot repro
+--remote-run-cache` it makes the row a miss, and
+the stage runs ([When a row restores nothing](#when-a-row-restores-nothing)). A dry run, a command
+that finds no pipeline, and every command with the setting off send and read no record. A record
+holds the value of a variable as a digest made with a key that is public, so whoever can read the
+remote can check a guess at a short value.
 
 ## Sharing Run-Cache Rows
 
@@ -329,6 +351,10 @@ this key format, so it differs from the key an earlier Pivot, which recorded no 
 computed for the same inputs, a stage with no file input included: a row such a Pivot pushed is
 never read
 ([Records written before Pivot recorded executable bits](../concepts/caching.md#records-written-before-pivot-recorded-executable-bits)).
+The same folder holds the records of what a run used
+([What Gets Transferred](#what-gets-transferred)), one object for each result, under a key of 64
+hex characters too: a SHA-256 of the result's local run-cache key and the hash of each of its
+outputs, which no row read finds.
 
 ### How a push writes a row
 
@@ -411,7 +437,8 @@ too: given `--push` or `--remote-run-cache`, `pivot repro` exits 2 before anythi
 either key true such a run reads and pushes no row and says so once on stderr. Explicit
 `--no-push` and `--no-remote-run-cache` override their keys and remain accepted in those modes.
 `pivot fetch` and `pivot run` take neither option and ignore both keys. With no option and both
-keys false (the default), no command reads or writes a remote run-cache row.
+keys false (the default), no command reads or writes a remote run-cache row; the records of what
+a run used go with `core.watch_undeclared` alone ([What Gets Transferred](#what-gets-transferred)).
 
 ### When a row restores nothing
 
@@ -580,6 +607,14 @@ row naming a lost object overwrites it, which on GCS also needs `storage.objects
 object upload that overwrites does. On S3, rows also need `s3:ListBucket` on the bucket: without
 it S3 answers a get of a key that holds no row with 403, not 404, so each stage with no row on
 the remote still runs but is named on stderr as a read the remote refused.
+
+With `core.watch_undeclared` on, the records of what a run used
+([What Gets Transferred](#what-gets-transferred)) need the same permissions, on S3
+`s3:ListBucket` too. Without it, `pivot pull` and `pivot fetch` fail for each stage whose result
+has no record on the remote, `pivot push` and `pivot repro --push` fail for each stage whose
+records are not on the remote yet, and a row whose result has no record there is a miss, so its
+stage runs. A push that adds records to a result's object overwrites it, which on GCS needs
+`storage.objects.delete`.
 
 `remote.retries`, `remote.connect_timeout`, and `remote.jobs` apply to both clouds.
 

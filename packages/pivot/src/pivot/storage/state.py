@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
     from pivot.fingerprint import AstHashEntry
     from pivot.run_history import RunCacheEntry, RunManifest
-    from pivot.types import DeferredWrites, NoCommitRecord, UndeclaredUse
+    from pivot.types import DeferredWrites, NoCommitRecord
 
 # Key prefixes for different entry types
 _HASH_PREFIX = b"hash:"  # File hash entries
@@ -44,13 +44,6 @@ _LOCK_FORM_PREFIX = b"lockform:"  # Each stage's lock file as JSON (``lock_forms
 # Per stage, until a lock is written for it: what a --no-commit run of it ran, for `pivot commit`,
 # and the `*.pvt` files Pivot wrote into its outputs as its own (`pvt_members`)
 _NOCOMMIT_PREFIX = b"nocommit:"
-# Per stage: what its last results used without declaring it (`types.UndeclaredUse`), newest first,
-# and the version of that form. A record of another version reads as none, but one of version 2 as
-# far as it goes: where the stage looked at a link, it lacks what is there that the link leads to.
-_UNDECLARED_PREFIX = b"undeclared:"
-_UNDECLARED_VERSION = 3
-_UNDECLARED_WITHOUT_BEHIND = 2
-_UNDECLARED_KEPT = 5
 # The keys `types.NoCommitRecord` declares that are each a str -> str mapping the reader validates
 # alone; the bit maps are each a str -> bool mapping, `params` is a JSON object, `reads` a list of
 # content hashes and `instance_of` a string, each validated alone too.
@@ -486,63 +479,6 @@ def _json_object(value: bytes | None) -> dict[str, object] | None:
     except (ValueError, RecursionError):  # no JSON, no UTF-8, or a number of too many digits
         return None
     return typing.cast("dict[str, object]", data) if isinstance(data, dict) else None
-
-
-def _is_list_of[T](value: object, kind: type[T]) -> typing.TypeGuard[list[T]]:
-    return isinstance(value, list) and all(
-        isinstance(item, kind) for item in typing.cast("list[object]", value)
-    )
-
-
-def _is_undeclared_find(value: object) -> bool:
-    if not _is_dict_of(value, object) or not _is_list_of(value.get("unreached", []), str):
-        return False
-    if value.keys() - {"unreached"} != {"question", "answer", "carried"}:
-        return False
-    question, answer = value["question"], value["answer"]
-    if not _is_dict_of(question, object) or len(question) != 1:
-        return False
-    ((kind, of),) = question.items()
-    if kind in ("dir_without", "others_in"):
-        is_asked = (
-            _is_list_of(of, object)
-            and len(of) == 2
-            and isinstance(of[0], str)
-            and _is_list_of(of[1], str)
-        )
-    else:
-        is_asked = kind in ("file", "link", "dir", "variable") and isinstance(of, str)
-    is_answer = answer is None or isinstance(answer, str | bool)
-    return is_asked and is_answer and isinstance(value["carried"], bool)
-
-
-def _is_undeclared_use(value: object) -> typing.TypeGuard[UndeclaredUse]:
-    return (
-        _is_dict_of(value, object)
-        and value.keys() == {"result", "finds", "unheard"}
-        and isinstance(value["result"], str)
-        and _is_list_of(value["unheard"], str)
-        and _is_list_of(value["finds"], object)
-        and all(_is_undeclared_find(find) for find in value["finds"])
-    )
-
-
-def _undeclared_uses(value: bytes | None) -> list[UndeclaredUse]:
-    """The uses a stage's `undeclared:` record lists: none where it is of a version that is not
-    read. A malformed use is dropped and hides no other."""
-    record = _json_object(value)
-    version = None if record is None else record.get("version")
-    if record is None or version not in (_UNDECLARED_VERSION, _UNDECLARED_WITHOUT_BEHIND):
-        return []
-    uses = record.get("uses")
-    if not _is_list_of(uses, object):
-        return []
-    found = [use for use in uses if _is_undeclared_use(use)]
-    if version == _UNDECLARED_WITHOUT_BEHIND:
-        for find in (find for use in found for find in use["finds"]):
-            if str(find["answer"]).startswith("link ") and "link" in find["question"]:
-                find["answer"] = None  # nobody can tell, so the stage runs once more
-    return found
 
 
 def lock_form_key(stage_name: str) -> bytes:
@@ -1324,14 +1260,6 @@ class StateDB:
             del record[_NO_COMMIT_INSTANCE_OF]
         return typing.cast("NoCommitRecord", typing.cast("object", record))
 
-    def get_undeclared_uses(self, stage_name: str) -> list[UndeclaredUse]:
-        """What the stage's last results used without declaring it, newest first. What cannot be
-        read counts as no record, as for a result whose run nobody watched."""
-        self._check_closed()
-        with self._read_transaction() as txn:
-            value = txn.get(_UNDECLARED_PREFIX + stage_name.encode())
-        return _undeclared_uses(value)
-
     def list_no_commit_reads(self) -> set[str]:
         """The objects every stage's `nocommit:` record lists as read by hash (`reads`), as
         `pivot commit` would write them into a lock: a malformed list is dropped, as
@@ -1518,17 +1446,6 @@ class StateDB:
                     txn.put(nocommit_key, json.dumps(record).encode())
                 elif "clear_no_commit_record" in deferred and deferred["clear_no_commit_record"]:
                     txn.delete(nocommit_key)
-
-                if "undeclared_use" in deferred:
-                    use = deferred["undeclared_use"]
-                    undeclared_key = _UNDECLARED_PREFIX + stage_name.encode()
-                    stored = _undeclared_uses(txn.get(undeclared_key))
-                    uses = [one for one in stored if one["result"] != use["result"]]
-                    if use["unheard"] is not None:
-                        uses = [use, *uses][:_UNDECLARED_KEPT]
-                    if uses != stored:
-                        record = {"version": _UNDECLARED_VERSION, "uses": uses}
-                        txn.put(undeclared_key, json.dumps(record).encode())
         except lmdb.MapFullError as e:
             raise self._database_full_error() from e
 

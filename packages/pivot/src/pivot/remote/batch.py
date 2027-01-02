@@ -45,6 +45,28 @@ DEFAULT_CONCURRENCY = 20
 BULK_EXISTS_LIST_THRESHOLD = 50
 
 
+class OneClient[C]:
+    """The one client of every request in a block (``RemoteStorage.one_client``), which ``new``
+    opens with the first of them. A backend's single requests open a client each, which for many of
+    them costs more than the requests."""
+
+    def __init__(self, new: Callable[[], AbstractAsyncContextManager[C]]) -> None:
+        self._new: Callable[[], AbstractAsyncContextManager[C]] = new
+        self._opening: asyncio.Lock = asyncio.Lock()
+        self._opened: contextlib.AsyncExitStack[bool | None] = contextlib.AsyncExitStack()
+        self._client: C | None = None
+
+    async def get(self) -> C:
+        """The client. Where it cannot open, the next request tries again."""
+        async with self._opening:
+            if self._client is None:
+                self._client = await self._opened.enter_async_context(self._new())
+            return self._client
+
+    async def close(self) -> None:
+        await self._opened.aclose()
+
+
 class Unreadable(NamedTuple):
     """A cache object the remote holds whose bytes a download cannot read now, and why."""
 
