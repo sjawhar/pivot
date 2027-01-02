@@ -23,6 +23,7 @@ from pivot import (
     executor,
     explain,
     loaders,
+    lock_record,
     project,
     run_history,
     skip,
@@ -275,8 +276,8 @@ def test_diff_code_change(
     expected_new_hash: str | None,
     expected_type: str,
 ) -> None:
-    """diff_code_manifests detects added, modified, and removed components."""
-    changes = skip.diff_code_manifests(old, new)
+    """code_changes finds added, modified, and removed components."""
+    changes = lock_record.code_changes(old, new)
 
     assert len(changes) == 1
     assert changes[0]["key"] == expected_key
@@ -290,7 +291,7 @@ def test_diff_code_multiple_changes() -> None:
     old = {"func:a": "hash_a", "func:b": "hash_b"}
     new = {"func:a": "hash_a_new", "func:c": "hash_c"}
 
-    changes = skip.diff_code_manifests(old, new)
+    changes = lock_record.code_changes(old, new)
 
     keys = {change["key"]: change for change in changes}
     assert len(keys) == 3
@@ -303,7 +304,7 @@ def test_diff_code_unchanged() -> None:
     """Returns no changes when a code manifest is unchanged."""
     manifest = {"func:helper": "abc123", "self:stage": "def456"}
 
-    assert skip.diff_code_manifests(manifest, manifest) == []
+    assert lock_record.code_changes(manifest, manifest) == []
 
 
 @pytest.mark.parametrize(
@@ -322,7 +323,7 @@ def test_diff_code_unchanged() -> None:
         pytest.param({"epochs": 10}, {}, "epochs", 10, None, "removed", id="removed"),
     ],
 )
-def test_diff_params_change(
+def test_param_changes_change(
     old: dict[str, object],
     new: dict[str, object],
     expected_key: str,
@@ -330,8 +331,8 @@ def test_diff_params_change(
     expected_new_value: object,
     expected_type: str,
 ) -> None:
-    """diff_params detects added, modified, and removed parameters."""
-    changes = skip.diff_params(old, new)
+    """param_changes finds added, modified, and removed parameters."""
+    changes = lock_record.param_changes(old, new)
 
     assert len(changes) == 1
     assert changes[0]["key"] == expected_key
@@ -340,9 +341,9 @@ def test_diff_params_change(
     assert changes[0]["change_type"] == expected_type
 
 
-def test_diff_params_nested_changed() -> None:
+def test_param_changes_nested_changed() -> None:
     """Detects a changed nested parameter value."""
-    changes = skip.diff_params(
+    changes = lock_record.param_changes(
         {"model": {"hidden_size": 256}},
         {"model": {"hidden_size": 512}},
     )
@@ -352,18 +353,18 @@ def test_diff_params_nested_changed() -> None:
     assert changes[0]["change_type"] == "modified"
 
 
-def test_diff_params_unchanged() -> None:
+def test_param_changes_unchanged() -> None:
     """Returns no changes when parameters are unchanged."""
     params = {"learning_rate": 0.01, "epochs": 10}
 
-    assert skip.diff_params(params, params) == []
+    assert lock_record.param_changes(params, params) == []
 
 
-def test_diff_params_treats_nan_as_unchanged() -> None:
+def test_param_changes_treats_nan_as_unchanged() -> None:
     """A recorded NaN is not equal to a fresh NaN in Python; the canonical text is."""
-    assert skip.diff_params({"ceiling": float("nan")}, {"ceiling": float("nan")}) == []
-    assert skip.params_equal({"c": [float("nan")]}, {"c": [float("nan")]})
-    assert not skip.params_equal({"c": float("nan")}, {"c": 1.0})
+    assert lock_record.param_changes({"ceiling": float("nan")}, {"ceiling": float("nan")}) == []
+    assert lock_record.param_changes({"c": [float("nan")]}, {"c": [float("nan")]}) == []
+    assert lock_record.param_changes({"c": float("nan")}, {"c": 1.0})
 
 
 @pytest.mark.parametrize(
@@ -406,10 +407,10 @@ def test_diff_deps_change(
     expected_new_hash: str | None,
     expected_type: str,
 ) -> None:
-    """diff_dep_hashes detects added, modified, and removed dependencies."""
+    """input_changes finds added, modified, and removed dependencies."""
     old_by_identity = {ArtifactIdentity(path, None): hash_info for path, hash_info in old.items()}
     new_by_identity = {ArtifactIdentity(path, None): hash_info for path, hash_info in new.items()}
-    changes = skip.diff_dep_hashes(old_by_identity, new_by_identity)
+    changes = lock_record.input_changes(old_by_identity, new_by_identity)
 
     assert len(changes) == 1
     assert changes[0]["identity"] == expected_identity
@@ -424,7 +425,7 @@ def test_diff_deps_directory_compares_listing_hashes() -> None:
     old: dict[ArtifactIdentity, HashInfo] = {identity: DirHash(hash="tree_abc", size=10, nfiles=1)}
     new: dict[ArtifactIdentity, HashInfo] = {identity: DirHash(hash="tree_def", size=10, nfiles=1)}
 
-    changes = skip.diff_dep_hashes(old, new)
+    changes = lock_record.input_changes(old, new)
 
     assert len(changes) == 1
     assert changes[0]["identity"] == identity
@@ -437,7 +438,7 @@ def test_diff_deps_unchanged() -> None:
     identity = ArtifactIdentity("data.csv", None)
     dep_hashes: dict[ArtifactIdentity, HashInfo] = {identity: {"hash": "abc123", "isexec": False}}
 
-    assert skip.diff_dep_hashes(dep_hashes, dep_hashes) == []
+    assert lock_record.input_changes(dep_hashes, dep_hashes) == []
 
 
 def test_get_stage_explanation_no_lock(mock_discovery: compose.Pipeline) -> None:

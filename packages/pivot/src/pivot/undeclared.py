@@ -20,7 +20,7 @@ import cloudpickle
 import loky
 
 import pivot
-from pivot import config, display, exceptions, ignore, lock_record, types, view_finder
+from pivot import config, display, ignore, types, view_finder
 from pivot.storage import cache, run_writes
 from pivot.types import FileHashEntry, UndeclaredAnswer, UndeclaredFind, UndeclaredUse
 
@@ -38,17 +38,6 @@ type _Answer = str | bool | None
 
 _logger = logging.getLogger(__name__)
 
-# No index has the package yet. The repository's group `watch` names the same source.
-_SOURCE: Final = (
-    "https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz"
-    "#subdirectory=tools/incremental/python"
-)
-_MISSING: Final = (
-    "core.watch_undeclared is on, and the package it needs, incremental-python, {}. Install this "
-    "one beside pivot, which builds it with Rust 1.98 or newer "
-    f'(`uv pip install "incremental-python @ {_SOURCE}"`), or turn the setting off '
-    "(`pivot config set core.watch_undeclared false`)."
-)
 _UNWATCHED: Final = (
     "core.watch_undeclared is on, and pivot cannot watch what the stages use: %s. They run, and a "
     "later change of something they used without declaring it will not run them again."
@@ -56,6 +45,10 @@ _UNWATCHED: Final = (
 _UNHEARD: Final = (
     "core.watch_undeclared is on, and %s. The stages run, a later change of something that only "
     "these used will not run them again, and `pivot status` names them as not known."
+)
+_UNASKED: Final = (
+    "core.watch_undeclared is on, and pivot cannot tell whether something a stage used without "
+    "declaring it has changed: %s. It decides as it does with the setting off."
 )
 NO_RECORD: Final = UndeclaredAnswer(
     unknown=("nobody watched the run that made this result, or its record is not here",)
@@ -74,20 +67,6 @@ _BEFORE_SOURCE: Final = (*importlib.machinery.EXTENSION_SUFFIXES, ".py")
 _LOOK: Final = "look "
 # A file system stamps a write with the time of its clock's last tick
 _TICK_NS: Final = 10_000_000
-
-
-def require_package() -> None:
-    """Raise ``ConfigValidationError`` unless the package the setting needs can be imported and its
-    records have all that is read here."""
-    try:
-        import incremental_python  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
-        import incremental_watch
-    except ImportError as error:
-        why = f"cannot be imported: {error}"
-        raise exceptions.ConfigValidationError(_MISSING.format(why)) from error
-    if "itself" not in incremental_watch.Record.__annotations__:  # the newest that is read
-        why = "is an older one, whose records lack what pivot reads"
-        raise exceptions.ConfigValidationError(_MISSING.format(why))
 
 
 def result_key(input_hash: str, output_hashes: Mapping[str, HashInfo]) -> str:
@@ -229,11 +208,10 @@ _worker: _Worker | None = None
 
 
 def watch() -> Watch | None:
-    """The watch of this process's workers; None where the setting is off, or, with one warning,
-    where the stages cannot be watched."""
+    """The watch of this process's workers; None where the setting is off, on a Mac, or, with one
+    warning, where the stages cannot be watched."""
     if not config.get_watch_undeclared():
         return None
-    require_package()
     return _made_watch(os.getpid())
 
 
@@ -243,9 +221,11 @@ def _made_watch(owner: int) -> Watch | None:
     import incremental_watch
 
     try:
+        library = incremental_python.watch_library()
+        if library is None and sys.platform != "linux":
+            return None
         directory = os.path.realpath(tempfile.mkdtemp(prefix="pivot-watch-"))
         atexit.register(_remove, directory, owner)
-        library = incremental_python.watch_library()
         if library is None:
             return Watch(directory, None)
         if any(character in directory for character in " :"):
@@ -627,6 +607,21 @@ class _Shared(NamedTuple):
     looks: dict[tuple[pathlib.Path, str], _Looks]  # by state database and path
 
 
+_WARNS: Final = threading.Lock()
+
+
+def warn_unasked(why: str) -> None:
+    """Say once why the engine cannot be asked: each stage would say it again, and several are
+    decided at once."""
+    with _WARNS:
+        _say_unasked(why)
+
+
+@functools.cache
+def _say_unasked(why: str) -> None:
+    _logger.warning(_UNASKED, why)
+
+
 class Asker:
     """Tells what a result used without declaring it and what has changed since. What the
     pipeline's stages declare now is left to Pivot's own comparison (``_is_compared``)."""
@@ -688,7 +683,7 @@ class Asker:
         except BaseException as error:  # noqa: BLE001 - a fault of the engine never fails a stage
             why = f"{type(error).__name__}: {error}"
             self._fault = _shown(f"pivot cannot compare what it used: {why}")
-            lock_record.warn_unasked(why)
+            warn_unasked(why)
             return UndeclaredAnswer(unknown=(self._fault,))
         if not changed:
             return UndeclaredAnswer(unknown=tuple(use["unheard"] or ()))
@@ -936,5 +931,4 @@ def asker(
     """The ``Asker`` of a command that decides what a run does; None with the setting off."""
     if not config.get_watch_undeclared():
         return None
-    require_package()
     return Asker(project_root, store, pipeline)

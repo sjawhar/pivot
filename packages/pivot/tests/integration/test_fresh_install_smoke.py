@@ -180,7 +180,8 @@ def _run(
 
 
 def _install_wheel(tmp_path: pathlib.Path, *requirements: str) -> str:
-    """Build pivot's wheel, install it and ``requirements`` into a new venv, return ``pivot``."""
+    """Build pivot's wheel, install it, what it takes beside it (``engine_requirements``) and
+    ``requirements`` into a new venv, return ``pivot``."""
     dist = tmp_path / "dist"
     build = _run(
         [helpers.uv_executable(), "build", "--package", "pivot", "--wheel", "--out-dir", str(dist)],
@@ -188,7 +189,9 @@ def _install_wheel(tmp_path: pathlib.Path, *requirements: str) -> str:
     )
     assert build.returncode == 0, build.stderr
     wheel = next(dist.glob("pivot-*.whl"))
-    return helpers.venv_pivot(tmp_path / "venv", str(wheel), *requirements)
+    return helpers.venv_pivot(
+        tmp_path / "venv", str(wheel), *helpers.engine_requirements(), *requirements
+    )
 
 
 @pytest.mark.skipif(not os.environ.get("CI"), reason="builds and installs wheels; runs in CI")
@@ -216,7 +219,7 @@ def test_pivot_tui_wheel_imports_against_the_pivot_wheel_built_beside_it(
     tui_wheel = next(dist.glob("pivot_tui-*.whl"))
 
     venv = tmp_path / "venv"
-    helpers.venv_pivot(venv, str(tui_wheel), str(pivot_wheel))
+    helpers.venv_pivot(venv, str(tui_wheel), str(pivot_wheel), *helpers.engine_requirements())
     python = venv / "bin" / "python"
     imported = _run([str(python), "-c", "import pivot_tui.diff"], tmp_path)
     assert imported.returncode == 0, imported.stdout + imported.stderr

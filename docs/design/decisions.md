@@ -108,8 +108,8 @@ only by the maintainer's decision, and the pull request that changes a rule says
 
 ## Execution
 
-- Pivot's core stays in Python. A part moves to another language only when a measurement shows
-  the need.
+- Pivot's core stays in Python, except the shared engine's comparison of a stage's last run with
+  what is there now. Another part moves only when a measurement shows the need.
 - Workers stay warm: Pivot reuses its worker processes within one `pivot repro`, and across the
   runs of one long-lived engine such as a `pivot repro --watch` session, so imports made for one
   stage serve the next ([Warm Workers](../architecture/execution.md#warm-workers)).

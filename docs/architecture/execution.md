@@ -1021,8 +1021,10 @@ between the stat and the read.
 
 `decision_inputs.Observer` supplies dependency hashes, restart refusals,
 read-object availability, output checks and row reads to `skip.decide`; it
-chooses no outcome itself. `skip.check_stage` is the lock comparison, called
-only by `decide`.
+chooses no outcome itself. `decide` asks `lock_record` whether the lock's code,
+params and inputs are still those of now. That module writes both sides as
+questions and answers, and the engine (`incremental_python.holds_now`) says what
+changed. `pivot commit` asks the same module.
 
 Predictions walk the run's plan with `status.walk_plan`, in producer order, with one
 read-only StateDB per state directory. A local or remote row contributes its
