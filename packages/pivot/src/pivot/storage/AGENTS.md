@@ -20,8 +20,6 @@ Test: `uv run pytest packages/pivot/tests/storage -n auto`.
 - `hash:` keys are absolute paths and `inode:` keys are device and inode numbers (both describe one machine's
   files); the other keys hold artifact identities or project-relative paths. The `hash:` stat holds the
   ctime, except of a linked output (`cache._change_time_ns`): a hard link moves it.
-- What a result's runs used without declaring it is no StateDB entry: it lies in the cache, one
-  file per record (`used_records.py`), so it goes where the result goes and writers need no lock.
 
 ## File-hash write-back
 - A command that reads or writes workspace files saves each file's hash: pass `pending=` to
