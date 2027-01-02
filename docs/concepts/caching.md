@@ -1279,10 +1279,13 @@ use the value: give it as a parameter, or name it in the stage's code (`seeds.SE
 
 #### What Pivot does not say
 
-Two things are left out. A stage that asks for the number of a line of its source, as a logged
-traceback does: an edit that only moves lines runs nothing. And a library that a stage set up with
-something it read, and that a later stage in the same worker uses (`random.seed(...)` in one stage,
-`random.random()` in the next): each later stage of the worker would have to say so.
+Two things are left out that a project can meet. A stage that asks for the number of a line of its
+source, as a logged traceback does: an edit that only moves lines runs nothing. And a library that a
+stage set up with something it read, and that a later stage in the same worker uses
+(`random.seed(...)` in one stage, `random.random()` in the next): each later stage of the worker
+would have to say so. The rarer ones are in
+[the list of `incremental-python`](https://github.com/sjawhar/incremental/blob/v0.3.0/python/incremental_watch/__init__.py),
+each with an example.
 
 ### Missing files and read objects
 
