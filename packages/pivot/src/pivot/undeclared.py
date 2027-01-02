@@ -690,13 +690,21 @@ class _FolderLook:
         self.done: threading.Event = threading.Event()
 
 
+class _FolderDigest:
+    """How files of one folder look, which one decision finds out for itself and the others."""
+
+    def __init__(self) -> None:
+        self.text: str | None = None
+        self.done: threading.Event = threading.Event()
+
+
 class _Shared(NamedTuple):
     """The looks that decisions share (``Asker._contents_now``, ``Asker._folder_now``)."""
 
     at: tuple[int, int] | None
     looks: dict[tuple[pathlib.Path, str], _Looks]  # by state database and path
     folders: dict[tuple[pathlib.Path, str, str], _FolderLook]  # and by folder and names
-    digests: dict[tuple[str, str], str]  # of the looks alone, by folder and names
+    digests: dict[tuple[str, str], _FolderDigest]  # of the looks alone, by folder and names
 
 
 _WARNS: Final = threading.Lock()
@@ -979,21 +987,27 @@ class Asker:
 
     def _looks_now(self, folder: str, names: str) -> str:
         """The digest of how the files ``names`` of ``folder`` look now, shared as in
-        ``_contents_now``. Two decisions at once can each take the looks, which is quick."""
+        ``_folder_now``."""
         import incremental_python
 
         at = self._undisturbed()
+        own = digest = _FolderDigest()
         if at is not None:
             with self._sharing:
                 if self._shared.at != at:
                     self._shared = _Shared(at, {}, {}, {})
-                digests = self._shared.digests
-            if (known := digests.get((folder, names))) is not None:
-                return known
-        digest = _digest_of(incremental_python.looks_of(os.path.join(self._root, folder), names))
-        if at is not None:
-            digests[folder, names] = digest
-        return digest
+                digest = self._shared.digests.setdefault((folder, names), own)
+        if digest is not own:
+            digest.done.wait()
+        if digest is own or digest.text is None:  # or the one that began had a fault
+            try:
+                looks = incremental_python.looks_of(os.path.join(self._root, folder), names)
+                own.text = _digest_of(looks)
+            finally:
+                own.done.set()
+            digest = own
+        assert digest.text is not None
+        return digest.text
 
     def _folder_now(
         self, state_db: state.StateDB, read: list[FileHashEntry], folder: str, names: str
