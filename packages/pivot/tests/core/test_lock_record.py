@@ -4,28 +4,20 @@ Which decision follows is in test_skip."""
 from __future__ import annotations
 
 import gc
-import importlib.abc
+import importlib
 import json
 import sys
-import threading
-import time
 from typing import TYPE_CHECKING, Any, override
 
+import incremental_python
 import pytest
 
 from pivot import lock_record
 from pivot.types import LockData
+from tests import recursion_gc_support
 
 if TYPE_CHECKING:
     from _collections_abc import dict_items
-
-incremental_python = pytest.importorskip(
-    "incremental_python", reason="the group `watch` is not installed"
-)
-
-
-class _Panics(BaseException):
-    pass
 
 
 def _helper_changed_params(recorded: object, now: object) -> list[str]:
@@ -54,6 +46,9 @@ def test_a_param_nested_deeper_than_json_goes_is_another_one() -> None:
     assert _helper_changed_params(_helper_deep(100), _helper_deep(100)) == []
     assert _helper_changed_params(_helper_deep(10005), 1) == ["x"]
     assert _helper_changed_params(_helper_deep(10005), _helper_deep(10005)) == ["x"]
+    # The encoder goes 10 * sys.getrecursionlimit() deep, less what is on the stack already
+    deepest = 10 * sys.getrecursionlimit() - recursion_gc_support._helper_stack_depth() - 20
+    assert _helper_changed_params(_helper_deep(deepest), _helper_deep(deepest)) == []
 
 
 def test_a_param_that_json_does_not_know_is_an_error() -> None:
@@ -62,74 +57,30 @@ def test_a_param_that_json_does_not_know_is_an_error() -> None:
 
 
 def test_a_param_that_json_does_not_know_and_one_side_alone_has_is_a_change() -> None:
-    changes = lock_record.changes(
-        LockData(code_manifest={}, params={"gone": object()}, dep_hashes={}, output_hashes={}),
-        {},
-        {"new": object()},
-        {},
-        [],
-        source_trusted=True,
-        reads_available=True,
-        bits_recorded=True,
-    )
-    assert [(change["key"], change["change_type"]) for change in changes.params] == [
+    changes = lock_record.param_changes({"gone": object()}, {"new": object()})
+    assert [(change["key"], change["change_type"]) for change in changes] == [
         ("gone", "removed"),
         ("new", "added"),
     ]
 
 
-def test_a_panic_of_the_engine_is_its_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    def panics(*_given: str) -> str:
-        raise _Panics("index out of bounds")
-
-    monkeypatch.setattr(incremental_python, "holds_now", panics)
-    with pytest.raises(lock_record.EngineError, match="_Panics: index out of bounds"):
-        _helper_changed_params(1, 1)
+def test_a_pivot_without_the_engine_says_what_to_install(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "incremental_python", None)
+    monkeypatch.delitem(sys.modules, "pivot.lock_record")
+    with pytest.raises(ImportError, match="--reinstall-package incremental-python pivot"):
+        importlib.import_module("pivot.lock_record")
 
 
-@pytest.mark.parametrize(
-    "error",
-    [
-        pytest.param(RuntimeError("for another machine"), id="an-error"),
-        pytest.param(ImportError("invalid ELF header"), id="a-broken-module"),
-        pytest.param(_Panics("as it loads"), id="a-panic"),
-    ],
-)
-def test_an_engine_that_cannot_be_loaded_is_as_none(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: BaseException
+@pytest.mark.parametrize("answer", ["{}", '{"excluded": "not complete"}'])
+def test_an_answer_that_says_neither_keeps_no_result(
+    monkeypatch: pytest.MonkeyPatch, answer: str
 ) -> None:
-    class Refuses(importlib.abc.MetaPathFinder):
-        @override
-        def find_spec(self, fullname: str, path: object, target: object = None) -> None:
-            if fullname == "incremental_python":
-                raise error
+    def holds_now(*_asked: str) -> str:
+        return answer
 
-    monkeypatch.delitem(sys.modules, "incremental_python")
-    monkeypatch.setattr(sys, "meta_path", [Refuses(), *sys.meta_path])
-    assert not lock_record.has_engine()
-    assert f"{type(error).__name__}: {error}" in caplog.text
-
-
-def test_threads_that_find_the_same_fault_at_once_warn_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    said, at_once = list[str](), threading.Barrier(4)
-
-    def says(_text: str, why: str) -> None:
-        time.sleep(0.05)
-        said.append(why)
-
-    def finds_it() -> None:
-        at_once.wait()
-        lock_record.warn_unasked("four at once")
-
-    monkeypatch.setattr(lock_record._logger, "warning", says)
-    threads = [threading.Thread(target=finds_it) for _ in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert said == ["four at once"]
+    monkeypatch.setattr(incremental_python, "holds_now", holds_now)
+    with pytest.raises(RuntimeError, match="does not say whether a result holds"):
+        _helper_changed_params(1, 2)
 
 
 def test_the_engine_is_asked_about_each_part_only_where_something_changed(
@@ -149,6 +100,41 @@ def test_the_engine_is_asked_about_each_part_only_where_something_changed(
     everything, parts = asked[0], asked[2]
     assert asked == [everything, everything, parts]
     assert parts > everything
+
+
+@pytest.mark.parametrize(
+    ("then", "now", "changed"),
+    [
+        ({"a": "b\0c", "d": "e"}, {"a": "b\0c", "d": "e"}, []),
+        ({"a": "b", "c\0d": "e"}, {"a": "b", "c\0d": "f"}, ["c\0d"]),
+        ({"a\0b": "c"}, {"a": "b\0c"}, ["a", "a\0b"]),
+        ({"\udcff": "\udcfe"}, {"\udcff": "\udcfd"}, ["\udcff"]),
+    ],
+    ids=["same", "another-value", "another-split", "no-text"],
+)
+def test_code_entries_that_hold_the_separator(
+    then: dict[str, str], now: dict[str, str], changed: list[str]
+) -> None:
+    changes = lock_record.changes(
+        LockData(code_manifest=then, params={}, dep_hashes={}, output_hashes={}),
+        now,
+        {},
+        {},
+        [],
+        source_trusted=True,
+        reads_available=True,
+        bits_recorded=True,
+    )
+
+    assert changes.holds is not bool(changed)
+    assert [change["key"] for change in changes.code] == changed
+
+
+def test_a_file_whose_name_is_no_text() -> None:
+    then, now = {"\udcff.txt": ("one", False)}, {"\udcff.txt": ("two", False)}
+
+    assert lock_record.other_files(then, dict(then)) == []
+    assert lock_record.other_files(then, now) == ["\udcff.txt"]
 
 
 def test_no_automatic_collection_runs_while_a_param_is_written() -> None:

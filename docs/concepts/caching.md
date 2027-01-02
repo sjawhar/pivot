@@ -923,7 +923,10 @@ summaries, the RPC answer for a mapped stage) counts it where it counts a
    bindings, collection kind and order, and each input's declared path.
    The comparison checks recorded read-object availability unless forced,
    waiting or missing a lock. A waiting prediction then gives `waits`, keeping
-   its diffs; a forced stage gives `run` and reads no row.
+   its diffs; a forced stage gives `run` and reads no row. The comparison is
+   the one of `incremental-python`, a package that comes with Pivot; where no
+   ready-made wheel of it fits the machine, installing Pivot builds it with Rust
+   1.98 or newer ([Installation](../getting-started/installation.md#installing-from-pypi)).
 4. Check outputs for a matching lock, or when missing read objects alone made
    the comparison recoverable. With a matching lock, available outputs give
    `skip` or `restore`; edited outputs are restored, not accepted as new results.
@@ -1019,26 +1022,8 @@ Stage: train
   Reason: table.yaml changed; the result used it, and the stage does not declare it
 ```
 
-The setting needs the `incremental-python` package beside Pivot. No index has it yet. For Linux on
-x86-64 with glibc 2.28 or newer, it is ready-made in each of
-[Pivot's releases](https://github.com/sjawhar/pivot/releases) that lists a file
-`incremental_python-….whl`. In a project that uv manages, name that file's address, and `uv.lock`
-keeps its hash:
-
-```toml
-[project]
-dependencies = ["pivot", "incremental-python; sys_platform == 'linux' and platform_machine == 'x86_64'"]
-
-[tool.uv.sources]
-incremental-python = { url = "https://github.com/sjawhar/pivot/releases/download/<release>/<wheel>" }
-```
-
-Elsewhere, this builds it from its source, with Rust 1.98 or newer. On a machine other than Linux on
-x86-64, C code and started programs are not heard:
-
-```bash
-uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz#subdirectory=tools/incremental/python"
-```
+On a machine other than Linux on x86-64, C code and started programs are not heard, and on a Mac
+nobody watches what a stage uses: Pivot then decides as with the setting off, and says so.
 
 The setting can only add a run: a stage
 that runs without the setting runs with it too. The record belongs to one result of the stage, in
@@ -1054,7 +1039,7 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
 | An output of any stage, what lies in it, and the folders above it | No: declare it, and the DAG orders the two stages |
 | The file of a Python module the stage imports, and where Python looked for it | No: the code fingerprint covers it |
-| What the stage changed itself; a temporary file, and which ones there are; a file of the project that `.pivotignore` names | No |
+| What the stage changed itself; a temporary file, and which ones there are, except where the temporary directory lies in the project (below); a file of the project that `.pivotignore` names | No |
 | A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the run that made the result first removed the folder (`shutil.rmtree`), or a link in its place |
 | The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
 | The time of a file, `os.path.getmtime("words.txt")`, or its number, `os.stat("words.txt").st_ino` | No: only its content counts |
@@ -1142,6 +1127,7 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 - Of a path with `..` in it, Pivot compares what it leads to, and not the folder before the `..`: a
   stage that reads `tables/../words.txt` stays where `tables` goes. Nor does it compare how many hard
   links a file has (`os.stat("words.txt").st_nlink`), or the names that C code finds by `wordexp`.
+- A file or a variable whose name is not valid UTF-8 starts nothing.
 - An output is known by where its folder leads as the stage ends. Where a link above it is turned
   between two commands (`data/p` led to `old`, now to `new`), Pivot misses a later change in `old`,
   which a stage read by that path.
@@ -1179,8 +1165,8 @@ Pivot cannot always know all that the run of a result used:
 - Nobody hears a program that is linked without the C library, C code that calls the kernel itself,
   or a process that C code forks. One that Python forks, as `multiprocessing` does, is heard.
 - A stage that takes all environment variables at once (`os.environ.copy()`) does not say which of
-  them it needs, one that uses the network does not say what came back, and one that asks for the
-  end of a file it appends to (`open("runs.log", "a").tell()`) depends on what was there.
+  them it needs, one that uses the network does not say what came back, and one that appends to a
+  file (`open("runs.log", "a").write("done")`) may depend on what was there.
 - A file whose name is not UTF-8 is in no record, and the stage says so.
 - Nobody watched a run with the setting off. The record of a run on another machine is not here, nor
   is it in a clone, or after `pivot commit` recorded the outputs.

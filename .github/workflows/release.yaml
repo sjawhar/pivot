@@ -6,32 +6,210 @@ on:
     types: [completed]
     branches: [main]
 
+# One run at a time, so each run reads the tags that the run before it pushed, and asks PyPI for the
+# engine after the run before it uploaded it. `queue: max` keeps every waiting run: by default
+# GitHub keeps one pending entry per group and cancels it when another arrives, and a cancelled run
+# leaves its commit for a later release.
+concurrency:
+  group: release
+  queue: max
+
 env:
   UV_VERSION: 0.13.15
 
 jobs:
-  release:
+  # Whether the commit releases, and whether PyPI has all of the version of incremental-python that
+  # it pins. Only a push to main of this repository releases. `branches: [main]` matches the
+  # triggering run's branch, and a pull request run's branch is the pull request's head branch,
+  # which a fork can name main. Every other job needs this one.
+  plan:
     runs-on: ubuntu-24.04
-    environment: pypi
-    # Only a push to main of this repository releases. `branches: [main]` matches the triggering
-    # run's branch, and a pull request run's branch is the pull request's head branch, which a
-    # fork can name main; this job checks out that run's head with a token that can push tags
-    # and a PyPI token.
     if: >-
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    # One release at a time, so each run reads the tags the run before it pushed. `queue: max`
-    # keeps every waiting run: by default GitHub keeps one pending entry per group and cancels it
-    # when another arrives, and a cancelled run leaves its commit for a later release.
-    concurrency:
-      group: release
-      queue: max
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release: ${{ steps.gate.outputs.release }}
+      version: ${{ steps.recorder.outputs.version }}
+      commit: ${{ steps.recorder.outputs.commit }}
+      published: ${{ steps.recorder.outputs.published }}
+
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.workflow_run.head_sha }}
+
+      # The release job runs the gate again, as it tags.
+      - name: Skip a released commit and hold one that main has changed past
+        id: gate
+        env:
+          TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          git show "$WORKFLOW_SHA:scripts/release_gate.py" >"$RUNNER_TEMP/release_gate.py"
+          python3 "$RUNNER_TEMP/release_gate.py" "$TESTED_SHA"
+
+      # PyPI has all of a version once it has its source package, which goes up last.
+      - name: Ask PyPI for the pinned version of incremental-python
+        id: recorder
+        if: steps.gate.outputs.release == 'true'
+        run: python3 scripts/build_recorder_wheel.py published
+
+  # The files of that version, from the source Pivot pins and checked against the hash in uv.lock.
+  # These jobs run the source of another repository, so they hold no token that writes and none for
+  # PyPI.
+  recorder-build:
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.published == 'false'
+    runs-on: ${{ matrix.machine }}
+    name: incremental-python ${{ matrix.kind }} (${{ matrix.machine }})
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - { kind: wheel, machine: ubuntu-24.04 }
+          - { kind: wheel, machine: ubuntu-24.04-arm }
+          - { kind: wheel, machine: macos-15 }
+          - { kind: sdist, machine: ubuntu-24.04 }
+
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
+        with:
+          version: "${{ env.UV_VERSION }}"
+          enable-cache: false
+
+      # On Linux the last check of the build loads the module with glibc 2.28, on which uv's own
+      # Python runs.
+      - name: Build
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+          uv python install 3.13
+          PYO3_PYTHON="$(uv python find --managed-python 3.13)"
+          export PYO3_PYTHON
+          uvx --from maturin==1.9.6 python3 scripts/build_recorder_wheel.py "$KIND" "$RUNNER_TEMP/dist"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: recorder-${{ matrix.kind }}-${{ matrix.machine }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Runs nothing of the other repository. A file PyPI already has stays as it is there: after a
+  # partial upload, a re-run of this job uploads the rest, and a re-run of all jobs builds again and
+  # uploads only what PyPI lacks.
+  recorder-publish:
+    needs: [plan, recorder-build]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: recorder-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
+        with:
+          version: "${{ env.UV_VERSION }}"
+          enable-cache: false
+
+      - name: Upload what PyPI lacks, the source package last
+        run: |
+          left="$(python3 scripts/build_recorder_wheel.py unpublished "$RUNNER_TEMP/dist")"
+          for name in $left; do
+            uv publish --check-url https://pypi.org/simple/ "$RUNNER_TEMP/dist/$name"
+          done
+
+  # Exactly that version installs from PyPI into an empty environment on each kind of machine, and
+  # its module is of the pinned commit. PyPI can take a while to list an upload. It runs at each
+  # release, also where the plan found the version there: the run that uploaded it can have failed
+  # here. `!cancelled()` runs it although the jobs before it were skipped then.
+  recorder-installs:
+    needs: [plan, recorder-publish]
+    if: >-
+      !cancelled() && needs.plan.outputs.release == 'true' &&
+      (needs.plan.outputs.published == 'true' || needs.recorder-publish.result == 'success')
+    runs-on: ${{ matrix.machine }}
+    name: incremental-python from PyPI (${{ matrix.machine }})
+    timeout-minutes: 20
+    permissions: {}
+    strategy:
+      matrix:
+        machine: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+
+    steps:
+      - name: Install uv
+        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
+        with:
+          version: "${{ env.UV_VERSION }}"
+          enable-cache: false
+
+      - name: Install and import it
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+        run: |
+          empty="$RUNNER_TEMP/empty"
+          for try in 1 2 3 4 5 6 7 8 9 10; do
+            rm -rf "$empty"
+            uv venv --python 3.13 "$empty"
+            if uv pip install --python "$empty/bin/python" --no-cache --only-binary incremental-python \
+              --index-url https://pypi.org/simple/ "incremental-python==$VERSION"; then
+              break
+            fi
+            [ "$try" -lt 10 ] || exit 1
+            sleep 30
+          done
+          "$empty/bin/python" -I -c '
+          import importlib.metadata, sys
+          import incremental_python, incremental_watch
+          assert importlib.metadata.version("incremental-python") == sys.argv[1]
+          said = incremental_python.revision()
+          assert said["watch"] == incremental_watch.revision(), said
+          assert said["commit"] == sys.argv[2], said
+          print("incremental-python", sys.argv[1], "of", said["commit"])
+          ' "$VERSION" "$COMMIT"
+
+  # Tags and publishes only once the engine that the commit pins installs from PyPI. `!cancelled()`
+  # runs this job although the jobs that build and upload the engine were skipped. This job checks
+  # out the tested commit with a token that can push tags and a PyPI token.
+  release:
+    needs: [plan, recorder-installs]
+    if: >-
+      !cancelled() && needs.plan.outputs.release == 'true' &&
+      needs.recorder-installs.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: pypi
     permissions:
       contents: write
       id-token: write
-    outputs:
-      tag: ${{ steps.version.outputs.released == 'true' && steps.version.outputs.tag || '' }}
 
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -99,62 +277,3 @@ jobs:
         id: pypi
         if: steps.version.outputs.released == 'true'
         run: uv publish --check-url https://pypi.org/simple/
-
-  # The wheel of the package that `core.watch_undeclared` needs, so that using it takes no Rust. It
-  # comes after the release, which a failed build of another repository's source must not stop: a
-  # re-run of the failed job attaches it later. This job runs that source, so it may not write.
-  recorder-wheel:
-    needs: release
-    if: needs.release.outputs.tag != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          ref: ${{ needs.release.outputs.tag }}
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
-        with:
-          version: "${{ env.UV_VERSION }}"
-          enable-cache: false
-
-      # The build's last check loads the module with glibc 2.28, on which uv's own Python runs.
-      - name: Build the wheel
-        run: |
-          rustup toolchain install 1.98.0 --profile minimal
-          rustup default 1.98.0
-          uv python install 3.13
-          PYO3_PYTHON="$(uv python find --managed-python 3.13)"
-          export PYO3_PYTHON
-          uvx --from maturin==1.9.6 python3 scripts/build_recorder_wheel.py "$RUNNER_TEMP/wheels"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: recorder-wheel
-          path: ${{ runner.temp }}/wheels/*.whl
-          if-no-files-found: error
-          retention-days: 1
-
-  attach-recorder-wheel:
-    needs: [release, recorder-wheel]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: recorder-wheel
-          path: ${{ runner.temp }}/wheels
-
-      # Never with --clobber: users hold the wheel's hash in their lock, and two builds of one commit
-      # differ.
-      - name: Attach the wheel to the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: gh release upload "$TAG" "$RUNNER_TEMP"/wheels/*.whl --repo "$GITHUB_REPOSITORY"

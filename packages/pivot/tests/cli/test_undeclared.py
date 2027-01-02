@@ -30,9 +30,6 @@ if TYPE_CHECKING:
 
     from pivot import registry
 
-if "CI" not in os.environ:  # CI installs the group `watch`, and there nothing is skipped
-    pytest.importorskip("incremental_python", reason="the group `watch` is not installed")
-
 _IMPORTS = """\
 from __future__ import annotations
 
@@ -1451,35 +1448,6 @@ def test_run_with_the_setting_off_removes_the_record(used_table: _Project) -> No
 # ------------------------------------------------------------------------------------------------
 # Where nobody can watch
 # ------------------------------------------------------------------------------------------------
-
-
-def test_missing_package_stops_the_run(used_table: _Project) -> None:
-    hidden = used_table.home / "hidden"
-    hidden.mkdir()
-    (hidden / "incremental_python.py").write_text('raise ImportError("not installed")\n')
-    used_table.env["PYTHONPATH"] = str(hidden)
-
-    for command in ("repro", "status"):
-        done = used_table.pivot(command, exit_code=None)
-        assert done.returncode != 0
-        assert "core.watch_undeclared" in done.stderr
-        assert "incremental-python" in done.stderr
-
-
-def test_older_package_stops_the_run(used_table: _Project) -> None:
-    """It hears less, and does not say so in its records."""
-    hidden = used_table.home / "hidden"
-    hidden.mkdir()
-    (hidden / "sitecustomize.py").write_text(
-        "import incremental_watch\ndel incremental_watch.Record.__annotations__['itself']\n"
-    )
-    used_table.env["PYTHONPATH"] = str(hidden)
-
-    for command in ("repro", "status"):
-        done = used_table.pivot(command, exit_code=None)
-        assert done.returncode != 0
-        assert "an older one" in done.stderr
-        assert "uv pip install" in done.stderr
 
 
 def test_watch_that_cannot_start_is_said_once(project: _Project) -> None:

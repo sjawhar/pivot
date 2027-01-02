@@ -260,6 +260,32 @@ jobs:
       - *install-dependencies
       - *run-tests
 
+  # The suite runs on Linux. A Mac has no library that hears C code and programs, so there the engine
+  # decides and nobody watches what a stage uses without declaring it.
+  test-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
+    runs-on: macos-15
+    name: pivot on macOS
+    timeout-minutes: 45
+
+    steps:
+      - *checkout
+      - *install-uv
+      - *set-up-python
+
+      - name: Install dependencies
+        run: |-
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+          uv sync --all-groups --locked
+          echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Run what the engine decides
+        run: >-
+          pytest packages/pivot/tests/cli/test_machine_without_library.py
+          packages/pivot/tests/core/test_lock_record.py packages/pivot/tests/core/test_skip.py
+          -n auto
+
   known-regressions:
     # Runs on pushes to main only, so a PR that records or fixes a regression can still merge. The
     # draft condition every job carries changes nothing here today; it keeps a draft from running

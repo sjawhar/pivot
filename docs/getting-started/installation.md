@@ -11,6 +11,11 @@
 uv add pivot
 ```
 
+Pivot decides whether a stage's result still holds with `incremental-python`, a package in Rust
+that is installed with it. PyPI has it ready-made for Linux on x86-64 and on arm64 with glibc 2.28
+or newer, and for macOS on Apple silicon. Elsewhere, installing Pivot builds it from its source,
+which takes [Rust](https://rustup.rs) 1.98 or newer.
+
 ## Installing with Optional Dependencies
 
 ### Remote Storage
@@ -48,6 +53,9 @@ cd pivot
 # Install with uv
 uv sync --active
 ```
+
+In the repository, `incremental-python` is built from the commit that Pivot pins, with Rust 1.98 or
+newer.
 
 ## Verifying Installation
 

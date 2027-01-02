@@ -256,7 +256,7 @@ class Console:
             stage_name=name,
         )
         # A file dependency whose bytes are the same and whose executable bit changed is modified
-        # with two equal hashes (``skip.diff_dep_hashes``), as the RPC's ``DepChange`` keeps them
+        # with two equal hashes (``lock_record.changes``), as the RPC's ``DepChange`` keeps them
         self._print_changes(
             "Dependency Changes:",
             explanation["dep_changes"],

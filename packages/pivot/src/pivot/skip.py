@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import dataclasses
 import enum
-import json
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import pydantic
 
 from pivot import (
-    config,
     display,
     exceptions,
-    gc_guard,
     lock_record,
     parameters,
     run_history,
@@ -20,7 +17,6 @@ from pivot import (
 from pivot.types import (
     ArtifactIdentity,
     ChangeDecision,
-    ChangeType,
     CodeChange,
     DepChange,
     FileHashEntry,
@@ -29,7 +25,6 @@ from pivot.types import (
     ParamChange,
     Recovery,
     UnavailableReads,
-    identity_key,
 )
 
 if TYPE_CHECKING:
@@ -389,11 +384,13 @@ def decide(  # noqa: PLR0913 - the stage and its observations beside where its p
     hashes = hashed.hashes
     if hashed.missing or hashed.unreadable:
         code_changes = (
-            diff_code_manifests(lock_data["code_manifest"], stage.fingerprint)
+            lock_record.code_changes(lock_data["code_manifest"], stage.fingerprint)
             if lock_data is not None
             else []
         )
-        param_changes = diff_params(lock_data["params"], params) if lock_data is not None else []
+        param_changes = (
+            lock_record.param_changes(lock_data["params"], params) if lock_data is not None else []
+        )
         reasons = list[str]()
         if code_changes:
             reasons.append("Code changed")
@@ -741,9 +738,9 @@ def _mark_reason(
     manifest: dict[str, str], prefixes: tuple[str, ...], *, current: bool = False
 ) -> str | None:
     for key in manifest:
-        if key.startswith(prefixes):
-            prefix = next(one for one in prefixes if key.startswith(one))
-            return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
+        for prefix in prefixes:
+            if key.startswith(prefix):
+                return f"{_RERUN_MARK_REASONS[prefix][int(current)]}: {key.removeprefix(prefix)}"
     return None
 
 
@@ -812,8 +809,7 @@ def check_stage(
     is changed, with ``NO_EXECUTABLE_BITS_REASON`` only when no other reason applies: ``force``,
     code or a rerun mark, params, a dependency, output paths and unavailable reads each win.
 
-    With ``core.watch_undeclared`` on and its packages installed, the engine says what changed
-    (``lock_record.changes``), and Pivot compares only where the engine has a fault.
+    The engine says what changed (``lock_record.changes``); Pivot compares nothing itself.
 
     ``decide`` passes ``unavailable_reads`` for the lock it passes, and reads the stage's
     run-cache rows only after this returns changed=True.
@@ -825,29 +821,16 @@ def check_stage(
         return ChangeDecision(changed=True, reason=current_mark or "No previous run")
 
     without_bits = records_no_executable_bits(lock_data)
-    told: lock_record.Changes | None = None
-    if config.get_watch_undeclared() and lock_record.has_engine():
-        try:
-            told = lock_record.changes(
-                lock_data,
-                fingerprint,
-                params,
-                dep_hashes,
-                out_paths,
-                source_trusted=current_mark is None,
-                reads_available=unavailable_reads is None,
-                bits_recorded=not without_bits,
-            )
-        except lock_record.EngineError as fault:  # which never fails a stage
-            lock_record.warn_unasked(str(fault))
-    if told is not None:
-        holds, code_changes, param_changes, dep_changes, out_changed = told
-    else:
-        code_changes = diff_code_manifests(lock_data["code_manifest"], fingerprint)
-        param_changes = diff_params(lock_data["params"], params)
-        dep_changes = diff_dep_hashes(lock_data["dep_hashes"], dep_hashes)
-        out_changed = sorted(out_paths) != sorted(lock_data["output_hashes"].keys())
-        holds = not (without_bits or code_changes or param_changes or dep_changes or out_changed)
+    holds, code_changes, param_changes, dep_changes, out_changed = lock_record.changes(
+        lock_data,
+        fingerprint,
+        params,
+        dep_hashes,
+        out_paths,
+        source_trusted=current_mark is None,
+        reads_available=unavailable_reads is None,
+        bits_recorded=not without_bits,
+    )
 
     if not (code_changes or param_changes or dep_changes or out_changed) and (
         unavailable_reads is not None
@@ -922,129 +905,6 @@ def lock_change_reason(explanation: types.StageExplanation) -> str:
         out_changed=False,
         force=False,
     )
-
-
-# ---------------------------------------------------------------------------
-# Diff helpers
-# ---------------------------------------------------------------------------
-
-
-def diff_code_manifests(old: dict[str, str], new: dict[str, str]) -> list[CodeChange]:
-    changes = list[CodeChange]()
-    all_keys = sorted(set(old.keys()) | set(new.keys()))
-    for key in all_keys:
-        in_old = key in old
-        in_new = key in new
-        if not in_old:
-            changes.append(
-                CodeChange(key=key, old_hash=None, new_hash=new[key], change_type=ChangeType.ADDED)
-            )
-        elif not in_new:
-            changes.append(
-                CodeChange(
-                    key=key, old_hash=old[key], new_hash=None, change_type=ChangeType.REMOVED
-                )
-            )
-        elif old[key] != new[key]:
-            changes.append(
-                CodeChange(
-                    key=key, old_hash=old[key], new_hash=new[key], change_type=ChangeType.MODIFIED
-                )
-            )
-    return changes
-
-
-def diff_params(old: dict[str, Any], new: dict[str, Any]) -> list[ParamChange]:
-    changes = list[ParamChange]()
-    all_keys = sorted(set(old.keys()) | set(new.keys()))
-    for key in all_keys:
-        in_old = key in old
-        in_new = key in new
-        if not in_old:
-            changes.append(
-                ParamChange(
-                    key=key, old_value=None, new_value=new[key], change_type=ChangeType.ADDED
-                )
-            )
-        elif not in_new:
-            changes.append(
-                ParamChange(
-                    key=key, old_value=old[key], new_value=None, change_type=ChangeType.REMOVED
-                )
-            )
-        elif not params_equal(old[key], new[key]):
-            changes.append(
-                ParamChange(
-                    key=key, old_value=old[key], new_value=new[key], change_type=ChangeType.MODIFIED
-                )
-            )
-    return changes
-
-
-def params_equal(old: object, new: object) -> bool:
-    """Compare recorded and current params by their canonical JSON text.
-
-    Both sides are JSON-mode dumps with set members already sorted
-    (``parameters.get_effective_params``), so the text is the canonical encoding. Python
-    equality alone would call a NaN param changed on every run, because nan != nan.
-    """
-    try:
-        with gc_guard.pause_gc():
-            return json.dumps(old, sort_keys=True) == json.dumps(new, sort_keys=True)
-    except RecursionError:
-        # Current params are capped at depth 254 by Pydantic, so a value past CPython's C JSON
-        # recursion limit cannot equal them.
-        return False
-
-
-def diff_dep_hashes(
-    old: dict[ArtifactIdentity, HashInfo], new: dict[ArtifactIdentity, HashInfo]
-) -> list[DepChange]:
-    changes = list[DepChange]()
-    all_keys = sorted(set(old.keys()) | set(new.keys()), key=identity_key)
-    for key in all_keys:
-        in_old = key in old
-        in_new = key in new
-        if not in_old:
-            changes.append(
-                DepChange(
-                    identity=key,
-                    old_hash=None,
-                    new_hash=new[key]["hash"],
-                    change_type=ChangeType.ADDED,
-                )
-            )
-        elif not in_new:
-            changes.append(
-                DepChange(
-                    identity=key,
-                    old_hash=old[key]["hash"],
-                    new_hash=None,
-                    change_type=ChangeType.REMOVED,
-                )
-            )
-        else:
-            if not records_match(old[key], new[key]):
-                changes.append(
-                    DepChange(
-                        identity=key,
-                        old_hash=old[key]["hash"],
-                        new_hash=new[key]["hash"],
-                        change_type=ChangeType.MODIFIED,
-                    )
-                )
-    return changes
-
-
-def records_match(old: HashInfo, new: HashInfo) -> bool:
-    """Whether a lock's record ``old`` of an input or an output and its current record ``new`` are
-    the same: a directory's whole records, and a file's hash and executable bit, where a bit
-    unknown on either side (``isexec`` None: the lock's, in a lock written before Pivot recorded
-    the bit, or the current one, taken from such a producer lock) agrees with any
-    (``types.bits_agree``)."""
-    if "nfiles" in old or "nfiles" in new:
-        return old == new
-    return old["hash"] == new["hash"] and types.bits_agree(old["isexec"], new["isexec"])
 
 
 def _pull_restores_all(

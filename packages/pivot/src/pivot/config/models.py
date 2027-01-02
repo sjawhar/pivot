@@ -290,7 +290,7 @@ CONFIG_KEY_DESCRIPTIONS: dict[str, str] = {
     "core.run_history_retention": "Keep last N runs",
     "core.unsafe_fingerprinting": "Allow mutable closure captures (unsafe)",
     "core.watch_undeclared": "Run a stage again when a file or variable it used without declaring "
-    + "it changed (needs the incremental-python package)",
+    + "it changed",
     "core.keyed_index_distributions": "Distributions installed from a package index whose "
     + "installed files a dist: key hashes, as for one installed from git or a local path",
     "remote.jobs": "Concurrent transfer jobs",

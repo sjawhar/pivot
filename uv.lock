@@ -2228,6 +2228,7 @@ dependencies = [
     { name = "flatten-dict" },
     { name = "grandalf" },
     { name = "immutables" },
+    { name = "incremental-python" },
     { name = "lmdb" },
     { name = "loky" },
     { name = "networkx" },
@@ -2322,6 +2323,7 @@ requires-dist = [
     { name = "griffe", marker = "extra == 'docs'", specifier = ">=1.3.0" },
     { name = "hypothesis", marker = "extra == 'dev'", specifier = ">=6.140" },
     { name = "immutables", specifier = ">=0.21" },
+    { name = "incremental-python", url = "https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz", subdirectory = "tools/incremental/python" },
     { name = "joblib", marker = "extra == 'dev'", specifier = ">=1.4.0" },
     { name = "joblib-stubs", marker = "extra == 'dev'", specifier = ">=1.5.0" },
     { name = "lmdb", specifier = ">=1.4.0" },
@@ -2409,9 +2411,6 @@ dev = [
     { name = "pivot", extra = ["dev"] },
     { name = "pivot-tui", extra = ["dev"] },
 ]
-watch = [
-    { name = "incremental-python" },
-]
 
 [package.metadata]
 
@@ -2420,7 +2419,6 @@ dev = [
     { name = "pivot", extras = ["dev"], editable = "packages/pivot" },
     { name = "pivot-tui", extras = ["dev"], editable = "packages/pivot-tui" },
 ]
-watch = [{ name = "incremental-python", url = "https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz", subdirectory = "tools/incremental/python" }]
 
 [[package]]
 name = "platformdirs"
