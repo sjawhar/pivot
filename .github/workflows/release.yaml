@@ -6,10 +6,9 @@ on:
     types: [completed]
     branches: [main]
 
-# One run at a time, so each run reads the tags that the run before it pushed, and asks PyPI for the
-# engine after the run before it uploaded it. `queue: max` keeps every waiting run: by default
-# GitHub keeps one pending entry per group and cancels it when another arrives, and a cancelled run
-# leaves its commit for a later release.
+# One run at a time, so each run reads the tags that the run before it pushed. `queue: max` keeps
+# every waiting run: by default GitHub keeps one pending entry per group and cancels it when another
+# arrives, and a cancelled run leaves its commit for a later release.
 concurrency:
   group: release
   queue: max
@@ -33,9 +32,8 @@ jobs:
       contents: read
     outputs:
       release: ${{ steps.gate.outputs.release }}
-      version: ${{ steps.recorder.outputs.version }}
-      commit: ${{ steps.recorder.outputs.commit }}
-      published: ${{ steps.recorder.outputs.published }}
+      version: ${{ steps.engine.outputs.version }}
+      commit: ${{ steps.engine.outputs.commit }}
 
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
@@ -53,109 +51,18 @@ jobs:
           git show "$WORKFLOW_SHA:scripts/release_gate.py" >"$RUNNER_TEMP/release_gate.py"
           python3 "$RUNNER_TEMP/release_gate.py" "$TESTED_SHA"
 
-      # PyPI has all of a version once it has its source package, which goes up last.
+      # sjawhar/incremental publishes the engine. Where PyPI lacks the pinned version, this fails and
+      # nothing is released: publish it there, then re-run this run's failed jobs.
       - name: Ask PyPI for the pinned version of incremental-python
-        id: recorder
+        id: engine
         if: steps.gate.outputs.release == 'true'
-        run: python3 scripts/build_recorder_wheel.py published
-
-  # The files of that version, from the source Pivot pins and checked against the hash in uv.lock.
-  # These jobs run the source of another repository, so they hold no token that writes and none for
-  # PyPI.
-  recorder-build:
-    needs: plan
-    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.published == 'false'
-    runs-on: ${{ matrix.machine }}
-    name: incremental-python ${{ matrix.kind }} (${{ matrix.machine }})
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    strategy:
-      matrix:
-        include:
-          - { kind: wheel, machine: ubuntu-24.04 }
-          - { kind: wheel, machine: ubuntu-24.04-arm }
-          - { kind: wheel, machine: macos-15 }
-          - { kind: sdist, machine: ubuntu-24.04 }
-
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          persist-credentials: false
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
-        with:
-          version: "${{ env.UV_VERSION }}"
-          enable-cache: false
-
-      # On Linux the last check of the build loads the module with glibc 2.28, on which uv's own
-      # Python runs.
-      - name: Build
-        env:
-          KIND: ${{ matrix.kind }}
-        run: |
-          rustup toolchain install 1.98.0 --profile minimal
-          rustup default 1.98.0
-          uv python install 3.13
-          PYO3_PYTHON="$(uv python find --managed-python 3.13)"
-          export PYO3_PYTHON
-          uvx --from maturin==1.9.6 python3 scripts/build_recorder_wheel.py "$KIND" "$RUNNER_TEMP/dist"
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: recorder-${{ matrix.kind }}-${{ matrix.machine }}
-          path: ${{ runner.temp }}/dist/*
-          if-no-files-found: error
-          retention-days: 7
-
-  # Runs nothing of the other repository. A file PyPI already has stays as it is there: after a
-  # partial upload, a re-run of this job uploads the rest, and a re-run of all jobs builds again and
-  # uploads only what PyPI lacks.
-  recorder-publish:
-    needs: [plan, recorder-build]
-    runs-on: ubuntu-24.04
-    environment: pypi
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
-        with:
-          ref: ${{ github.event.workflow_run.head_sha }}
-          persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: recorder-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/dist
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@85856786d1ce8acfbcc2f13a5f3fbd6b938f9f41 # v7.1.2
-        with:
-          version: "${{ env.UV_VERSION }}"
-          enable-cache: false
-
-      - name: Upload what PyPI lacks, the source package last
-        run: |
-          left="$(python3 scripts/build_recorder_wheel.py unpublished "$RUNNER_TEMP/dist")"
-          for name in $left; do
-            uv publish --check-url https://pypi.org/simple/ "$RUNNER_TEMP/dist/$name"
-          done
+        run: python3 scripts/engine_on_pypi.py published --require
 
   # Exactly that version installs from PyPI into an empty environment on each kind of machine, and
-  # its module is of the pinned commit. PyPI can take a while to list an upload. It runs at each
-  # release, also where the plan found the version there: the run that uploaded it can have failed
-  # here. `!cancelled()` runs it although the jobs before it were skipped then.
-  recorder-installs:
-    needs: [plan, recorder-publish]
-    if: >-
-      !cancelled() && needs.plan.outputs.release == 'true' &&
-      (needs.plan.outputs.published == 'true' || needs.recorder-publish.result == 'success')
+  # its module is of the pinned commit. PyPI can take a while to list an upload.
+  engine-installs:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
     runs-on: ${{ matrix.machine }}
     name: incremental-python from PyPI (${{ matrix.machine }})
     timeout-minutes: 20
@@ -197,14 +104,11 @@ jobs:
           print("incremental-python", sys.argv[1], "of", said["commit"])
           ' "$VERSION" "$COMMIT"
 
-  # Tags and publishes only once the engine that the commit pins installs from PyPI. `!cancelled()`
-  # runs this job although the jobs that build and upload the engine were skipped. This job checks
+  # Tags and publishes only once the engine that the commit pins installs from PyPI. This job checks
   # out the tested commit with a token that can push tags and a PyPI token.
   release:
-    needs: [plan, recorder-installs]
-    if: >-
-      !cancelled() && needs.plan.outputs.release == 'true' &&
-      needs.recorder-installs.result == 'success'
+    needs: [plan, engine-installs]
+    if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-24.04
     environment: pypi
     permissions:

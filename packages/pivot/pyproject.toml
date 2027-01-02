@@ -23,7 +23,7 @@ dependencies = [
   "flatten-dict>=0.4.0",
   "grandalf>=0.8",
   "immutables>=0.21",
-  "incremental-python==0.2.2",
+  "incremental-python==0.3.0",
   "lmdb>=1.4.0",
   "loky>=3.5.6,<3.8",
   "networkx>=3.0",

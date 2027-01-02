@@ -429,52 +429,38 @@ def test_the_release_job_tags_and_publishes_only_what_the_gate_lets_through() ->
     ], pypi
 
 
-def test_pypi_has_the_pinned_engine_before_the_release_and_only_its_upload_may_write() -> None:
-    """Where PyPI lacks the version of ``incremental-python`` that the commit pins, jobs that hold
-    no token that writes and none for PyPI build it from the other repository's source, one job
-    that runs none of it uploads the files. Where PyPI has it, none of these runs. In both cases a
-    check installs that version from PyPI, and the release job tags only once it passed: also in
-    the run after one whose check failed. One run at a time, so two runs never build and upload one
-    version."""
-    build, upload, installs = (
-        _job(name) for name in ("recorder-build", "recorder-publish", "recorder-installs")
-    )
-    assert build["needs"] == "plan", build["needs"]
-    assert build["if"] == (
-        "needs.plan.outputs.release == 'true' && needs.plan.outputs.published == 'false'"
-    ), build["if"]
-    assert build["permissions"] == {"contents": "read"} and "environment" not in build, build
-    checkout = build["steps"][0]
-    assert checkout["with"] == {"ref": _HEAD_SHA, "persist-credentials": False}, checkout
-    assert "secrets." not in str(build) and "github.token" not in str(build), build
-    made = {(one["kind"], one["machine"]) for one in build["strategy"]["matrix"]["include"]}
+def test_pypi_has_the_pinned_engine_before_the_release() -> None:
+    """Another repository publishes ``incremental-python``. Where PyPI lacks the version that the
+    commit pins, the first job fails, and where that version does not install from PyPI on one of
+    the machines, the second does: each later job needs both, so no Pivot is released that nobody
+    can install. One run at a time."""
+    jobs = _workflow()["jobs"]
+    assert list(jobs) == ["plan", "engine-installs", "release"], list(jobs)
+    (asks,) = [step for step in _job("plan")["steps"] if step.get("id") == "engine"]
+    assert asks["run"] == "python3 scripts/engine_on_pypi.py published --require", asks
+    assert asks["if"] == "steps.gate.outputs.release == 'true'", asks
+
+    installs = _job("engine-installs")
+    assert installs["needs"] == "plan", installs["needs"]
+    assert installs["if"] == "needs.plan.outputs.release == 'true'", installs["if"]
+    assert installs["permissions"] == {} and "environment" not in installs, installs
     machines = ["ubuntu-24.04", "ubuntu-24.04-arm", "macos-15"]
-    assert made == {*(("wheel", machine) for machine in machines), ("sdist", "ubuntu-24.04")}
-
-    assert upload["needs"] == ["plan", "recorder-build"] and "if" not in upload, upload
-    assert upload["environment"] == "pypi", upload
-    assert upload["permissions"] == {"contents": "read", "id-token": "write"}, upload
-    (run,) = [step["run"] for step in upload["steps"] if "run" in step]
-    assert "uv publish --check-url https://pypi.org/simple/" in run, run
-    assert not any(word in str(upload) for word in ("rustup", "maturin", "uvx", "wheel.sh"))
-
-    assert installs["needs"] == ["plan", "recorder-publish"], installs["needs"]
-    assert installs["if"] == (
-        "!cancelled() && needs.plan.outputs.release == 'true' && "
-        "(needs.plan.outputs.published == 'true' || needs.recorder-publish.result == 'success')"
-    ), installs["if"]
     assert installs["strategy"]["matrix"]["machine"] == machines, installs
     (run,) = [step["run"] for step in installs["steps"] if "run" in step]
     assert '"incremental-python==$VERSION"' in run and "--only-binary incremental-python" in run
+    assert 'assert said["commit"] == sys.argv[2]' in run, run
+    assert not any("if" in step for step in installs["steps"]), installs["steps"]
 
+    # Where one of them fails, the run does not go on as if it had not
+    parts = [*jobs.values(), *(step for job in jobs.values() for step in job["steps"])]
+    assert not [part for part in parts if "continue-on-error" in part]
+
+    # No `always()` or `!cancelled()`: the job runs only where each job it needs has succeeded
     release = _release_job()
-    assert release["needs"] == ["plan", "recorder-installs"], release["needs"]
-    assert release["if"] == (
-        "!cancelled() && needs.plan.outputs.release == 'true' && "
-        "needs.recorder-installs.result == 'success'"
-    ), release["if"]
+    assert release["needs"] == ["plan", "engine-installs"], release["needs"]
+    assert release["if"] == "needs.plan.outputs.release == 'true'", release["if"]
     assert _workflow()["concurrency"] == {"group": "release", "queue": "max"}
-    assert not any("concurrency" in job for job in _workflow()["jobs"].values())
+    assert not any("concurrency" in job for job in jobs.values())
 
 
 def test_the_gate_step_runs_the_gate_of_the_workflows_own_commit(

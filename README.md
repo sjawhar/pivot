@@ -211,4 +211,4 @@ uv run ruff format . && uv run ruff check . && uv run basedpyright   # Quality
 
 ## License
 
-TBD
+[MIT](LICENSE)

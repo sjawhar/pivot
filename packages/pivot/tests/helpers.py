@@ -1612,10 +1612,10 @@ def venv_pivot(venv: pathlib.Path, *specs: str) -> str:
 def engine_requirements() -> tuple[str, ...]:
     """What an install of this tree's pivot into a new venv takes beside it. Pivot requires the
     version of ``incremental-python`` that it pins, which a pull request can move before PyPI has
-    it: until then, the pinned source (``scripts/build_recorder_wheel.py published``)."""
+    it: until then, the pinned source (``scripts/engine_on_pypi.py published``)."""
     root = pathlib.Path(__file__).resolve().parents[3]
     asked = subprocess.run(
-        [sys.executable, str(root / "scripts" / "build_recorder_wheel.py"), "published"],
+        [sys.executable, str(root / "scripts" / "engine_on_pypi.py"), "published"],
         env={key: value for key, value in os.environ.items() if key != "GITHUB_OUTPUT"},
         capture_output=True,
         text=True,
