@@ -16,7 +16,6 @@ from pivot import (
     decision_inputs,
     exceptions,
     loaders,
-    lock_record,
     parameters,
     run_history,
     skip,
@@ -215,7 +214,6 @@ def test_nothing_changed_reports_no_change() -> None:
 def test_pivot_compares_where_the_engine_is_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     """``pivot commit`` decides as with the setting off; the other commands ask for the package."""
     monkeypatch.setattr(config, "get_watch_undeclared", lambda: True)
-    monkeypatch.setattr(lock_record, "has_engine", lambda: False)
     monkeypatch.setitem(sys.modules, "incremental_python", None)  # an import of it fails
 
     result = skip.check_stage(

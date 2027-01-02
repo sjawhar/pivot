@@ -5,8 +5,6 @@ the same, and which are not. Nothing here compares; ``skip.check_stage`` words w
 
 from __future__ import annotations
 
-import functools
-import importlib.util
 import json
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -29,11 +27,14 @@ _EVERYTHING = "everything"
 _OUTPUT_PATHS, _SOURCE, _READS, _BITS = "output paths", "source", "reads", "executable bits"
 
 
-@functools.cache
 def has_engine() -> bool:
     """Whether the engine is installed. ``pivot commit`` decides without it, as with the setting
     off; the commands that need it say so (``undeclared.require_package``)."""
-    return importlib.util.find_spec("incremental_python") is not None
+    try:
+        import incremental_python  # noqa: F401  # pyright: ignore[reportUnusedImport] - availability check
+    except ImportError:
+        return False
+    return True
 
 
 class Changes(NamedTuple):
