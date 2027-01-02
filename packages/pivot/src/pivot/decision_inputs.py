@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pivot import exceptions, explain, reads, run_history, skip, types, undeclared
 from pivot.remote import run_cache
-from pivot.storage import cache, listing, lock, stage_files, state
+from pivot.storage import cache, listing, lock, stage_files, state, used_records
 from pivot.types import (
     ArtifactIdentity,
     FileHashEntry,
@@ -261,6 +261,9 @@ class Observer:
         self.hashed_dirs: dict[str, listing.HashedDirectory] | None = hashed_dirs
         # Tells what a result used without declaring it and has changed; None asks nothing
         self.asker: undeclared.Asker | None = asker
+        # What the runs that made the remote's row used (``remote_row``): a prediction keeps it
+        # nowhere else
+        self.brought: list[types.UndeclaredUse] = []
         # What the run's downloads put into the cache (the run's is empty): every read of the
         # cache below consults it, as the run reads the cache those downloads left
         self.published: cache.Published = published
@@ -351,17 +354,19 @@ class Observer:
             through=self.view,
         )
 
-    def undeclared_change(
-        self, name: str, run_key: str, lock_data: LockData
-    ) -> types.UndeclaredAnswer:
+    def undeclared_change(self, run_key: str, lock_data: LockData) -> types.UndeclaredAnswer:
         if self.asker is None:
             return types.UndeclaredAnswer()
-        if self.state_db is None:
-            return undeclared.NO_RECORD
-        result = undeclared.lock_key(run_history.local_run_cache_key(run_key), lock_data)
-        uses = self.state_db.get_undeclared_uses(name)
+        result = used_records.lock_key(run_history.local_run_cache_key(run_key), lock_data)
+        uses = [use for use in self.brought if use["result"] == result]
+        if self.store.cache_dir is not None:
+            try:
+                uses += used_records.read(self.store.cache_dir, result)
+            except OSError as error:
+                why = f"pivot cannot read its record: {exceptions.describe_error(error)}"
+                return types.UndeclaredAnswer(unknown=(why,))
         read = self.file_hash_entries if self.file_hash_entries is not None else []
-        return self.asker.change(uses, result, self.state_db, read)
+        return self.asker.change(used_records.newest(uses), self.state_db, read)
 
     def unavailable_outputs_reason(self, unavailable: list[types.ArtifactRef]) -> str:
         return _unavailable_outputs_reason(self.store, unavailable, self.view)
@@ -425,6 +430,7 @@ class Observer:
         found, fetched = self.remote(stage, run_key)
         if not isinstance(found, run_cache.RowHit):
             return found
+        self.brought = found.uses
         entry = run_history.as_remote_row(found.entry)
         output_hashes = row_output_hashes(entry, stage.outs)
         assert output_hashes is not None, "the remote read checked the row's outputs"

@@ -1182,6 +1182,20 @@ async def test_gcs_put_reads_the_real_precondition_failure(google: _Google) -> N
     assert sent == [("0", _CAPTURED_CREATE_BODY), ("0", _CAPTURED_CREATE_BODY)]
 
 
+@pytest.mark.parametrize("shared", [True, False])
+async def test_requests_of_one_block_share_a_client(google: _Google, shared: bool) -> None:
+    """Each client asks for a token of its own, so the token requests count the clients."""
+    remote = gcs.GCSRemote(f"gs://{_BUCKET}/p")
+
+    async with remote.one_client() if shared else contextlib.nullcontext():
+        for digit in "123":
+            assert await remote.get_run_cache_entry("train", digit * 64) is None
+        assert google.counts["token"] == (1 if shared else 3)
+
+    await remote.get_run_cache_entry("train", "4" * 64)
+    assert google.counts["token"] == (2 if shared else 4), "the block's client ended with it"
+
+
 async def test_gcs_replace_reads_the_real_answers(google: _Google) -> None:
     """E15: the stand-in replays the real answers captured from Cloud Storage
     (``fixtures/gcs/README.md``): the row's metadata (``metadata``, its generation), a replace at

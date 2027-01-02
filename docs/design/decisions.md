@@ -19,15 +19,20 @@ only by the maintainer's decision, and the pull request that changes a rule says
   params and inputs are unchanged, and reruns the stage when any of them changes. No option
   skips a stage whose code, params or inputs changed; a pipeline that wants such a skip changes
   its stages instead, for example so the stage no longer reads that input. `pivot commit`
-  records the outputs on disk as current without running the stage. Today it records them
-  against the inputs on disk now, also when a `--no-commit` run wrote those outputs from other
-  inputs; no rule here approves that.
+  records the outputs on disk as current without running the stage. Outputs that a
+  `--no-commit` run wrote are recorded with the code and inputs of that run. Where a param or
+  an input changed since, `pivot commit` refuses and names it, unless the lock in place already
+  records these same outputs with what is there now. Other outputs are recorded as given by
+  hand, with the code, params and inputs of now.
 - `core.watch_undeclared`, off by default, adds to that rule and never takes from it: a stage
   also reruns when something it used without declaring it changed. With it on, unchanged code,
   params and inputs are no longer enough to reuse a result, to restore an edited output or to
-  take a stored or shared result whose own run left such a record here, and `pivot commit`,
-  `checkout`, `pull`, `push`, `fetch`, `list`, `dag` and `params` decide without that question
-  ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)).
+  take a stored or shared result. The record of what a run used is stored, pushed and pulled
+  with its result, and the machine that takes the result checks it there. A result whose run
+  left no record is taken on its code, params and inputs alone, and `pivot status` says that it
+  is not known whether anything else changed. `pivot commit`, `checkout`, `pull`, `push`,
+  `fetch`, `list`, `dag` and `params` decide without that question ([What a stage uses and does
+  not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)).
   What only a module of the project used as it was imported counts for the stages whose own code
   gets at that module; for each other stage a change of it runs nothing, and Pivot names it in
   `pivot status`, `--explain` and `pivot verify` instead, never silently

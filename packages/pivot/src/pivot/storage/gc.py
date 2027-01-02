@@ -57,6 +57,7 @@ from pivot.storage import (
     naming,
     state,
     track,
+    used_records,
 )
 from pivot.storage import mounts as mounts_mod
 from pivot.types import is_dir_hash
@@ -2499,6 +2500,16 @@ def execute_plan(plan: Plan, *, snapshot: StoreSnapshot, roots: Roots) -> Object
         if prefix_fd is not None:
             os.close(prefix_fd)
     return removed
+
+
+def collect_used_records(snapshot: StoreSnapshot, roots: Roots, *, grace_hours: float) -> int:
+    """Remove what the runs that made a result used (``used_records``) where no record of
+    ``roots`` names an output of that result any more, and the grace is over: nothing restores the
+    result then. Returns how many records went. The caller holds ``naming_exclusive``, as for
+    ``execute_plan``."""
+    named = roots["named"] | roots["run_cache"] | roots["linked"]
+    cutoff = time.time() - grace_hours * 3600
+    return used_records.collect(snapshot.object_root, named, cutoff)
 
 
 def _remove_at(

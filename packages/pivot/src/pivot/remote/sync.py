@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, NamedTuple, NotRequired, TypedDict
 
 from pivot import config, exceptions, expansion, metrics, names, project, registry, types
 from pivot import state_dir as state_dir_mod
-from pivot.remote import batch, blobs, protocol
+from pivot.remote import batch, blobs, protocol, used
 from pivot.remote import config as remote_config
 from pivot.remote import run_cache as run_cache_mod
 from pivot.storage import cache, disk, listing, lock, member_skip, track
@@ -733,7 +733,8 @@ async def _push_rows(  # noqa: PLR0913 - the stores, the targets, and the listin
                 remote, cache_dir / "files", stage_name, row, jobs=slots.jobs
             )
 
-    results = await asyncio.gather(*(push_one(name) for name in stages), return_exceptions=True)
+    async with remote.one_client():
+        results = await asyncio.gather(*map(push_one, stages), return_exceptions=True)
     pushed = dict[str, run_cache_mod.RowPush]()
     for stage_name, result in zip(stages, results, strict=True):
         if stage_name in discovery_errors:
@@ -813,7 +814,9 @@ async def _push_async(
     templates: Mapping[str, MapTemplate] | None = None,
     run_cache: bool = False,
 ) -> PushSummary:
-    """The objects (``_push_objects``), then, with ``run_cache``, the rows (``_push_rows``):
+    """The objects (``_push_objects``), then, with ``run_cache``, the rows (``_push_rows``), else,
+    with ``core.watch_undeclared`` on, what the runs that made each stage's result used
+    (``used.push_all``), which a row's push sends itself (``run_cache.push_stage``):
     a directory listing the cache lacks is read from its committed file into memory, into one
     mapping both steps send it from, and never stored in the cache."""
     jobs = jobs if jobs is not None else config.get_remote_jobs()
@@ -831,11 +834,17 @@ async def _push_async(
         templates,
         unstored,
     )
+    unsent = list[str]()
+    if all_stages is not None and not run_cache and config.get_watch_undeclared():
+        results = used.recorded(
+            row_stages(targets, all_stages), all_stages, state_dir, cache_dir / "files"
+        )
+        unsent = await used.push_all(remote, results, cache_dir / "files", jobs)
     summary = PushSummary(
         transferred=objects["transferred"],
         skipped=objects["skipped"],
-        failed=objects["failed"],
-        errors=objects["errors"],
+        failed=objects["failed"] + len(unsent),
+        errors=objects["errors"] + unsent,
     )
     if run_cache:
         summary["rows"] = (
@@ -1255,14 +1264,19 @@ def pull(
     *,
     templates: Mapping[str, MapTemplate] | None = None,
     prefetched: frozenset[str] | None = None,
+    used_stages: Callable[[], dict[str, RegistryStageInfo]] | None = None,
 ) -> TransferSummary:
-    """Pull from remote storage the objects of ``targets`` the cache lacks, or with no targets
+    """Pull from remote storage the objects of ``targets`` the cache lacks (and, with
+    ``core.watch_undeclared`` on, what the run that made the result of each stage of
+    ``row_stages`` used, ``used.pull_all``), or with no targets
     those of every committed lock file, every tracked path, and the locks at git HEAD of the
     stages whose lock on disk this pivot can read (``_pull_hashes``). ``templates`` are the
     pipeline's mapped stages, read for ``targets`` only (``get_target_hashes``). ``prefetched``
     are the objects this command downloaded before the pull (``fetch_objects``: listings mapped
-    stages expand over); the summary counts them transferred, never skipped."""
-    return asyncio.run(
+    stages expand over); the summary counts them transferred, never skipped. ``used_stages``
+    gives, once the objects came, the stages whose records come in place of ``all_stages``: with
+    no targets, the instances of each mapped stage, which a listing that came can first name."""
+    summary = asyncio.run(
         _pull_async(
             cache_dir,
             state_dir,
@@ -1277,6 +1291,17 @@ def pull(
             prefetched=prefetched,
         )
     )
+    if not config.get_watch_undeclared():
+        return summary
+    stages = all_stages if used_stages is None else used_stages()
+    if stages is not None:
+        object_root = cache_dir / "files"
+        results = used.recorded(row_stages(targets, stages), stages, state_dir, object_root)
+        jobs = jobs if jobs is not None else config.get_remote_jobs()
+        missed = asyncio.run(used.pull_all(remote, results, object_root, jobs))
+        summary["failed"] += len(missed)
+        summary["errors"] += missed
+    return summary
 
 
 async def _held_by(remote: protocol.RemoteStorage, hashes: set[str], jobs: int) -> set[str]:

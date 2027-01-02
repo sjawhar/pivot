@@ -18,12 +18,11 @@ import incremental_python
 import pytest
 
 from pivot import config, undeclared
-from pivot.storage import cache, run_writes, state
+from pivot.storage import cache, run_writes, state, used_records
 from pivot.types import (
     ArtifactTag,
     DeferredWrites,
     DirHash,
-    FileHash,
     UndeclaredAnswer,
     UndeclaredFind,
     UndeclaredUse,
@@ -129,9 +128,7 @@ def _helper_settled(
     asker: undeclared.Asker, db: state.StateDB, find: UndeclaredFind
 ) -> tuple[list[UndeclaredFind], list[FileHashEntry]]:
     """What is kept of a worker's ``find``, and the file hashes to save with it."""
-    writes = DeferredWrites(
-        undeclared_use=UndeclaredUse(result="this", finds=[find], unheard=["a program"])
-    )
+    writes = DeferredWrites(undeclared_use=_helper_kept([find], ["a program"]))
     asker.settle(writes, db)
     assert "undeclared_use" in writes and "file_hash_entries" in writes
     assert writes["undeclared_use"]["unheard"] == ["a program"]
@@ -143,6 +140,17 @@ def _helper_find(
 ) -> UndeclaredFind:
     kind = "variable" if name.isupper() else "file"
     return UndeclaredFind(question={kind: name}, answer=answer, carried=carried)
+
+
+_NEWEST, _OLDER, _OLDEST = (f"2027-01-02T00:00:0{second}.000000+00:00" for second in (3, 2, 1))
+
+
+def _helper_kept(
+    finds: list[UndeclaredFind], unheard: list[str] | None, *, made: str = _NEWEST
+) -> UndeclaredUse:
+    """A record of the result ``this``, as the cache keeps it (``used_records``); ``unheard`` None
+    where nobody watched its run."""
+    return UndeclaredUse(result="this", outputs=["0" * 16], made=made, finds=finds, unheard=unheard)
 
 
 @pytest.mark.parametrize(
@@ -192,15 +200,12 @@ def test_change_names_what_changed(
     _helper_engine(monkeypatch, {"same": "then", "LEVEL": "now"} | dict.fromkeys("abcde", "now"))
     asker = _helper_asker(tmp_path)
 
-    uses = [
-        UndeclaredUse(result="other", finds=[], unheard=[]),
-        UndeclaredUse(result="this", finds=finds, unheard=["a program"]),
-    ]
+    uses = [_helper_kept(finds, ["a program"])]
     # What is known decides: where something changed, nobody asks for more
     unknown = ("a program",) if reason is None else ()
-    assert asker.change(uses, "this", db, []) == UndeclaredAnswer(reason, unknown)
-    assert asker.change(uses, "other", db, []) == UndeclaredAnswer()
-    assert asker.change(uses, "a result nobody watched", db, []) == undeclared.NO_RECORD
+    assert asker.change(uses, db, []) == UndeclaredAnswer(reason, unknown)
+    assert asker.change(uses, None, []) == UndeclaredAnswer(reason, unknown), "without a database"
+    assert asker.change([], db, []) == undeclared.NO_RECORD
 
 
 _A_CHANGED = "a changed; the result used it, and the stage does not declare it"
@@ -267,14 +272,29 @@ def test_change_of_what_the_settings_excuse_is_named_and_starts_nothing(
     _helper_engine(monkeypatch, dict.fromkeys(("LEVEL", "a", "/else/log", "/else/log.old"), "now"))
     reasons = {"LEVEL": "only names the build", "/else/log": "only goes into the log"}
     asker = _helper_asker(tmp_path, excused=reasons)
-    use = UndeclaredUse(result="this", finds=finds, unheard=["a program"])
+    use = _helper_kept(finds, ["a program"])
 
     unknown = ("a program",) if changed is None else ()
-    answer = asker.change([use], "this", db, [])
+    answer = asker.change([use], db, [])
     assert answer == UndeclaredAnswer(changed, unknown, excused=excused)
     assert [_helper_settled(asker, db, find)[0] for find in finds] == [[find] for find in finds]
-    without = _helper_asker(tmp_path).change([use], "this", db, [])
+    without = _helper_asker(tmp_path).change([use], db, [])
     assert (without.changed is None, without.excused) == (finds[0]["answer"] == "now", ())
+
+
+def test_excuse_of_a_file_beside_the_project_names_it_by_its_absolute_path(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record names it from the project, where it lies in the same git checkout."""
+    _helper_engine(monkeypatch, {"../log": "now", "../log.old": "now"})
+    log = f"{tmp_path.parent}/log"
+    asker = _helper_asker(tmp_path, excused={log: "only goes into the log"})
+
+    answer = asker.change([_helper_kept([_helper_find("../log")], [])], db, [])
+    assert answer.changed is None
+    assert answer.excused == (f"{log} changed; excused in the settings: only goes into the log",)
+    other = asker.change([_helper_kept([_helper_find("../log.old")], [])], db, [])
+    assert other.changed is not None and other.excused == ()
 
 
 @pytest.mark.parametrize("answer", ["then", "now"])
@@ -285,16 +305,16 @@ def test_excuse_of_what_only_an_import_used_takes_the_doubt_away_and_leaves_it_n
     finds = [_helper_find("LEVEL", answer), _helper_find("SEED", "now")]
     for find in finds:
         find["unreached"] = ["seeds"]
-    uses = [UndeclaredUse(result="this", finds=finds, unheard=["a program"])]
+    uses = [_helper_kept(finds, ["a program"])]
 
     asker = _helper_asker(tmp_path, excused={"LEVEL": "only names the build"})
-    found = asker.change(uses, "this", db, [])
+    found = asker.change(uses, db, [])
     assert found.excused == ((_LEVEL_EXCUSED,) if answer == "then" else ())
     assert (found.changed, found.unknown) == (None, ("a program",))
     (uncounted,) = found.uncounted
     assert uncounted.startswith("the environment variable LEVEL, the environment variable SEED: ")
 
-    without = _helper_asker(tmp_path).change(uses, "this", db, [])
+    without = _helper_asker(tmp_path).change(uses, db, [])
     assert without.uncounted == found.uncounted
     assert ("LEVEL" in without.unknown[0]) == (answer == "then")
 
@@ -305,8 +325,8 @@ def test_use_that_only_an_import_had_is_named_where_the_stage_runs_for_another(
     _helper_engine(monkeypatch, {"LEVEL": "now", "SEED": "now"})
     seed = _helper_find("SEED", "now")
     seed["unreached"] = ["seeds"]
-    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL"), seed], unheard=[])
-    answer = _helper_asker(tmp_path).change([use], "this", db, [])
+    use = _helper_kept([_helper_find("LEVEL"), seed], [])
+    answer = _helper_asker(tmp_path).change([use], db, [])
     assert answer.changed is not None and "LEVEL" in answer.changed
     (uncounted,) = answer.uncounted
     assert uncounted.startswith("the environment variable SEED: ")
@@ -318,20 +338,304 @@ def test_excuse_hides_the_password_of_a_url(
     """Every command prints it, and the state database of none keeps it."""
     _helper_engine(monkeypatch, {"LEVEL": "now"})
     asker = _helper_asker(tmp_path, excused={"LEVEL": "as in https://me:word@host/page"})
-    use = UndeclaredUse(result="this", finds=[_helper_find("LEVEL")], unheard=[])
-    assert asker.change([use], "this", db, []).excused == (
+    use = _helper_kept([_helper_find("LEVEL")], [])
+    assert asker.change([use], db, []).excused == (
         "LEVEL changed; excused in the settings: as in https://***@host/page",
     )
 
 
 def test_result_is_named_by_its_outputs_too() -> None:
     """The same inputs can give another output, where something undeclared changed it."""
-    one, two = FileHash(hash="1" * 16, isexec=False), FileHash(hash="2" * 16, isexec=False)
+    one, two = "1" * 16, "2" * 16
 
-    assert undeclared.result_key("run", {"a": one, "b": two}) == undeclared.result_key(
+    assert used_records.result_key("run", {"a": one, "b": two}) == used_records.result_key(
         "run", {"b": two, "a": one}
     )
-    assert undeclared.result_key("run", {"a": one}) != undeclared.result_key("run", {"a": two})
+    assert used_records.result_key("run", {"a": one}) != used_records.result_key("run", {"a": two})
+
+
+def _helper_listed(folder: str, *, without: list[str], answer: str = "then") -> UndeclaredFind:
+    return UndeclaredFind(question={"dir_without": [folder, without]}, answer=answer, carried=False)
+
+
+_A_CHANGED_ALONE = UndeclaredAnswer(_A_CHANGED)
+
+
+@pytest.mark.parametrize(
+    ("uses", "answer"),
+    [
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a")], []),
+                _helper_kept([_helper_find("same")], [], made=_OLDER),
+            ],
+            UndeclaredAnswer(),
+            id="an-older-one-that-heard-everything-holds",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a")], []),
+                _helper_kept([_helper_find("same")], ["a program"], made=_OLDER),
+            ],
+            _A_CHANGED_ALONE,
+            id="an-older-one-with-gaps-says-nothing-of-what-changed",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a")], ["a program"]),
+                _helper_kept([_helper_find("a", "now")], ["a program"], made=_OLDER),
+            ],
+            UndeclaredAnswer(unknown=("a program",)),
+            id="an-older-one-with-gaps-has-what-changed-as-it-is-now",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a"), _helper_find("b")], []),
+                _helper_kept([_helper_find("a", "now")], ["a program"], made=_OLDER),
+            ],
+            UndeclaredAnswer(
+                "a, b changed; the result used them, and the stage does not declare them"
+            ),
+            id="an-older-one-with-gaps-says-nothing-of-one-of-two",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a")], []),
+                _helper_kept(
+                    [UndeclaredFind(question={"link": "a"}, answer="now", carried=False)],
+                    ["a program"],
+                    made=_OLDER,
+                ),
+            ],
+            _A_CHANGED_ALONE,
+            id="an-older-one-with-gaps-asks-another-question-of-the-place",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_listed("a", without=["b"])], []),
+                _helper_kept(
+                    [_helper_listed("a", without=["c"], answer="now")], ["a program"], made=_OLDER
+                ),
+            ],
+            _A_CHANGED_ALONE,
+            id="an-older-one-with-gaps-leaves-out-other-names-of-the-folder",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a")], []),
+                _helper_kept([_helper_find("same")], ["a program"], made=_OLDER),
+                _helper_kept([_helper_find("same")], [], made=_OLDEST),
+            ],
+            UndeclaredAnswer(),
+            id="one-that-heard-everything-behind-one-with-gaps-holds",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("a")], []),
+                _helper_kept([_helper_find("b")], [], made=_OLDER),
+            ],
+            _A_CHANGED_ALONE,
+            id="every-older-one-changed-too",
+        ),
+        pytest.param(
+            [
+                _helper_kept([_helper_find("same")], ["a program"]),
+                _helper_kept([_helper_find("a")], [], made=_OLDER),
+            ],
+            UndeclaredAnswer(unknown=("a program",)),
+            id="the-newest-holds-and-an-older-one-changed",
+        ),
+        pytest.param(
+            [
+                _helper_kept([], [used_records.NOBODY_WATCHED]),
+                _helper_kept([_helper_find("a")], [], made=_OLDER),
+            ],
+            undeclared.NO_RECORD,
+            id="nobody-watched-the-newest-after-one-that-changed",
+        ),
+        pytest.param(
+            [
+                _helper_kept([], [used_records.NOBODY_WATCHED]),
+                _helper_kept([_helper_find("same")], [], made=_OLDER),
+            ],
+            undeclared.NO_RECORD,
+            id="nobody-watched-the-newest-after-one-that-holds",
+        ),
+    ],
+)
+def test_newest_record_decides_and_an_older_one_that_finds_all_as_it_was_can_keep_the_result(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    uses: list[UndeclaredUse],
+    answer: UndeclaredAnswer,
+) -> None:
+    """A result can have been made more than once, each time with another content of something
+    that the stage does not declare; ``uses`` are its records, newest first. Where the newest says
+    that something changed, an older one keeps the result only where it holds, and where it heard
+    everything or has itself what changed: the newest can have used what nobody heard an older one
+    use. Where the newest holds, or nobody watched its run, an older one says nothing."""
+    _helper_engine(monkeypatch, {"same": "then", "a": "now", "b": "now"})
+    asker = _helper_asker(tmp_path)
+
+    assert asker.change(uses, db, []) == answer
+
+
+def test_older_record_keeps_the_result_where_only_what_an_import_used_changed(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such a change runs no stage, whichever of the records says it, and it is named."""
+    _helper_engine(monkeypatch, {"a": "now", "same": "then", "SEED": "now"})
+    seed = _helper_find("SEED")
+    seed["unreached"] = ["seeds"]
+    newest = _helper_kept([_helper_find("a")], [])
+    older = _helper_kept([_helper_find("same"), seed], [], made=_OLDER)
+
+    answer = _helper_asker(tmp_path).change([newest, older], db, [])
+
+    assert answer.changed is None
+    (why,) = answer.unknown
+    assert why.startswith("the environment variable SEED changed") and "seeds" in why
+
+
+def test_older_record_whose_import_alone_used_what_the_newest_finds_changed_keeps_nothing(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stage can get at it, as the newest says, and the older one had yet another value."""
+    _helper_engine(monkeypatch, {"SEED": "now"})
+    seed = _helper_find("SEED", "before")
+    seed["unreached"] = ["seeds"]
+    uses = [_helper_kept([_helper_find("SEED")], []), _helper_kept([seed], [], made=_OLDER)]
+
+    changed = _helper_asker(tmp_path).change(uses, db, []).changed
+
+    assert changed is not None and "SEED changed" in changed
+
+
+def test_older_record_with_gaps_keeps_nothing_by_what_nobody_compares(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An earlier stage in its worker read the input of a stage, so it is left out there, although
+    the record names it: nobody looks whether it is as it was."""
+    _helper_engine(monkeypatch, {})
+    table = tmp_path / "data" / "raw" / "a.txt"
+    table.parent.mkdir(parents=True)
+    table.write_text("now")
+    newest = _helper_kept([_helper_find("data/raw/a.txt")], [])
+    of_another = _helper_find("data/raw/a.txt", "before", carried=True)
+    older = _helper_kept([of_another], ["a program"], made=_OLDER)
+
+    changed = _helper_asker(tmp_path).change([newest, older], db, []).changed
+
+    assert changed is not None and "data/raw/a.txt changed" in changed
+
+
+def test_record_of_a_run_nobody_watched_asks_what_the_newest_one_asks_as_it_is_now(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each answer of the newest record could say for good that something changed, and a record
+    that asks nothing would hide from each checkout that gets it what the others ask. What a stage
+    declares now, and what nobody can tell now, is left out."""
+    _helper_engine(
+        monkeypatch,
+        {"LEVEL": "now", "latest": "link runs/2", "UNSURE": None, "data/skip/one.txt": "now"}
+        | {"SEED": "now"},
+    )
+    seed = _helper_find("SEED")
+    seed["unreached"] = ["seeds"]
+    table = tmp_path / "table.bin"
+    table.write_text("2")
+    asker = _helper_asker(tmp_path)
+    object_root = tmp_path / "cache" / "files"
+    asked = [
+        _helper_find("table.bin"),
+        _helper_find("LEVEL", carried=True),
+        UndeclaredFind(question={"link": "latest"}, answer="link runs/1", carried=False),
+        _helper_find("data/skip/one.txt"),
+        _helper_find("UNSURE"),
+        seed,
+    ]
+    for use in (_helper_kept([_helper_find("OTHER")], []), _helper_kept(asked, ["a program"])):
+        asker.keep(object_root, use, db, [])
+    read: list[FileHashEntry] = []
+
+    asker.keep(object_root, _helper_kept([], None), db, read)
+
+    kept = used_records.read(object_root, "this")
+    assert [use["finds"] for use in kept] == [
+        [
+            _helper_find("table.bin", cache.hash_file(table)[0]),
+            _helper_find("LEVEL", "now", carried=True),
+            UndeclaredFind(question={"link": "latest"}, answer="link runs/2", carried=False),
+            {**seed, "answer": "now"},
+        ],
+        asked,
+        [_helper_find("OTHER")],
+    ]
+    assert [use["unheard"] for use in kept] == [[used_records.NOBODY_WATCHED], ["a program"], []]
+    assert len(read) == 1, "the hash of the file, for the caller to save"
+
+
+def test_result_of_a_run_nobody_watched_gets_no_record_where_it_has_none(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Such a record could only say that nobody knows, as no record says."""
+    _helper_engine(monkeypatch)
+    asker = _helper_asker(tmp_path)
+    object_root = tmp_path / "cache" / "files"
+
+    asker.keep(object_root, _helper_kept([], None), db, [])
+
+    assert used_records.read(object_root, "this") == []
+    assert not (tmp_path / "cache").exists(), "nothing is written"
+
+
+def test_fault_of_the_engine_keeps_no_record_of_a_run_nobody_watched(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A record that asks nothing would be the newest, and would hide for good what the others ask:
+    the records stay as they were, with one warning."""
+    _helper_engine(monkeypatch, {"LEVEL": "now"})
+    asker = _helper_asker(tmp_path)
+    object_root = tmp_path / "cache" / "files"
+    asker.keep(object_root, _helper_kept([_helper_find("LEVEL", "now")], []), db, [])
+    kept = used_records.read(object_root, "this")
+    monkeypatch.setattr("incremental_python.answers_now", _helper_fault)
+    undeclared._say_unasked.cache_clear()
+
+    for _run in range(2):
+        asker.keep(object_root, _helper_kept([], None), db, [])
+
+    assert used_records.read(object_root, "this") == kept
+    (told,) = caplog.messages
+    assert "a fault of the engine" in told
+
+
+def test_file_that_changes_after_a_fault_of_the_engine_runs_the_stage(
+    tmp_path: pathlib.Path, db: state.StateDB, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run nobody watched ends while the engine fails; then the engine works again, and a file
+    that the result used changes."""
+    _helper_engine(monkeypatch)
+    table = tmp_path / "table.bin"
+    table.write_text("1")
+    asker = _helper_asker(tmp_path)
+    object_root = tmp_path / "cache" / "files"
+    used = _helper_kept([_helper_find("table.bin", cache.hash_file(table)[0])], [])
+    asker.keep(object_root, used, db, [])
+    monkeypatch.setattr("incremental_python.answers_now", _helper_fault)
+    undeclared._say_unasked.cache_clear()
+    asker.keep(object_root, _helper_kept([], None), db, [])
+    _helper_engine(monkeypatch)
+    table.write_text("2")
+
+    changed = _helper_asker(tmp_path).change(used_records.read(object_root, "this"), db, [])
+
+    reason = "table.bin changed; the result used it, and the stage does not declare it"
+    assert changed.changed == reason
 
 
 @pytest.mark.parametrize(
@@ -355,9 +659,9 @@ def test_fault_of_the_engine_decides_as_with_the_setting_off(
     undeclared._say_unasked.cache_clear()
     asker = _helper_asker(tmp_path)
 
-    uses = [UndeclaredUse(result="this", finds=[_helper_find("a")], unheard=[])]
+    uses = [_helper_kept([_helper_find("a")], [])]
     for _stage in range(2):
-        answer = asker.change(uses, "this", db, [])
+        answer = asker.change(uses, db, [])
         assert answer.changed is None
         assert [why in one for one in answer.unknown] == [True]
     (told,) = caplog.messages
@@ -395,8 +699,8 @@ def test_what_a_stage_declares_is_left_to_pivot(
     for carried, expected in ((False, compared), (True, compared_carried)):
         for path in (name, str(tmp_path / name)):
             find = _helper_find(path, carried=carried)
-            use = UndeclaredUse(result="this", finds=[find], unheard=[])
-            changed = asker.change([use], "this", db, []).changed
+            use = _helper_kept([find], [])
+            changed = asker.change([use], db, []).changed
             assert (changed is not None) is expected, (path, carried)
             assert _helper_settled(asker, db, find)[0] == ([find] if expected else [])
 
@@ -433,9 +737,9 @@ def test_file_that_many_stages_used_is_read_once(
     assert _helper_settled(asker, db, by_link) == ([_helper_find("link.bin", content)], read)
     db.save_file_hash_entries(read)
     assert _helper_settled(asker, db, find) == (finds, [])
-    uses = [UndeclaredUse(result="this", finds=finds, unheard=[])]
+    uses = [_helper_kept(finds, [])]
     for asks in (asker, _helper_asker(tmp_path)):
-        assert asks.change(uses, "this", db, read_now := []) == UndeclaredAnswer()
+        assert asks.change(uses, db, read_now := []) == UndeclaredAnswer()
         assert read_now == []
     assert reads() == ["table.bin"] * 2, "the second by this test"
     assert finds == [_helper_find("table.bin", content)]
@@ -447,7 +751,7 @@ def test_file_that_many_stages_used_is_read_once(
     asker.stage_ended()
     for _stage in range(3):
         reason = "table.bin changed; the result used it, and the stage does not declare it"
-        assert asker.change(uses, "this", db, read_now := []).changed == reason
+        assert asker.change(uses, db, read_now := []).changed == reason
         assert len(read_now) == 1
     assert reads() == ["table.bin"] * 3, "the second by this test"
 
@@ -461,7 +765,7 @@ def looks(mocker: MockerFixture) -> Callable[[], int]:
 
 def _helper_use(asker: undeclared.Asker, db: state.StateDB, path: pathlib.Path) -> UndeclaredUse:
     find = _helper_find(path.name, undeclared._look(str(path)))
-    return UndeclaredUse(result="this", finds=_helper_settled(asker, db, find)[0], unheard=[])
+    return _helper_kept(_helper_settled(asker, db, find)[0], [])
 
 
 def test_stages_that_are_decided_at_once_look_at_a_file_once(
@@ -480,7 +784,7 @@ def test_stages_that_are_decided_at_once_look_at_a_file_once(
 
     def decide(_stage: int) -> UndeclaredAnswer:
         begin.wait()
-        return asker.change([use], "this", db, [])
+        return asker.change([use], db, [])
 
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         assert set(pool.map(decide, range(8))) == {UndeclaredAnswer()}
@@ -527,7 +831,7 @@ def test_look_from_before_something_of_the_run_could_write_is_not_taken(
     use = _helper_use(asker, db, table)
     if when in ("it-ran-at-the-look", "it-runs-at-both"):
         asker.stage_starts()
-    assert asker.change([use], "this", db, []) == UndeclaredAnswer()
+    assert asker.change([use], db, []) == UndeclaredAnswer()
 
     time.sleep(0.02)  # past the clock's tick
     if when in ("it-ended", "it-runs"):
@@ -537,7 +841,7 @@ def test_look_from_before_something_of_the_run_could_write_is_not_taken(
         asker.stage_ended()
     elif when == "restored":
         run_writes.disk_written([tmp_path / "output"])
-    assert "table.bin changed" in str(asker.change([use], "this", db, []).changed)
+    assert "table.bin changed" in str(asker.change([use], db, []).changed)
 
 
 def test_path_that_many_stages_declare_is_resolved_once(
@@ -551,8 +855,8 @@ def test_path_that_many_stages_declare_is_resolved_once(
     asker = _helper_asker(tmp_path, ("one", "two", "three"))
     real = mocker.spy(os.path, "realpath")
     for _stage in range(3):
-        use = UndeclaredUse(result="this", finds=[], unheard=[])
-        assert asker.change([use], "this", db, []) == UndeclaredAnswer()
+        use = _helper_kept([], [])
+        assert asker.change([use], db, []) == UndeclaredAnswer()
     resolved = [str(call.args[0]) for call in real.call_args_list]
     assert str(tmp_path / "code.toml") in resolved
     assert len(resolved) == len(set(resolved))
@@ -581,11 +885,11 @@ def test_link_above_many_inputs_is_followed_once_per_decision(
         list_stages=lambda: ["one"], get_stage={"one": stage}.__getitem__
     )
     asker = undeclared.Asker(tmp_path, helpers.workspace_store(tmp_path, bindings), pipeline, {})
-    use = UndeclaredUse(result="this", finds=[], unheard=[])
-    asker.change([use], "this", db, [])
+    use = _helper_kept([], [])
+    asker.change([use], db, [])
 
     real = mocker.spy(os.path, "realpath")
-    asker.change([use], "this", db, [])
+    asker.change([use], db, [])
     assert [str(call.args[0]) for call in real.call_args_list] == [str(tmp_path / "data")]
 
 

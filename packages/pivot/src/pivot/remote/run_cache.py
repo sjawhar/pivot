@@ -26,10 +26,19 @@ from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
 import yaml
 
-from pivot import display, exceptions, gc_guard, run_history, skip, types, yaml_config
-from pivot.remote import batch, blobs, keys
+from pivot import (
+    config,
+    display,
+    exceptions,
+    gc_guard,
+    run_history,
+    skip,
+    types,
+    yaml_config,
+)
+from pivot.remote import batch, blobs, keys, used
 from pivot.remote import config as remote_config
-from pivot.storage import cache, disk, listing, lock, state, workspace
+from pivot.storage import cache, disk, listing, lock, state, used_records, workspace
 
 if TYPE_CHECKING:
     import threading
@@ -85,11 +94,14 @@ def configured_remote(
 class RowHit(NamedTuple):
     """A row that can restore its stage: the stage's 64-hex run key it was read at, the row as
     the remote holds it, and every object it names (each output, each directory's listing and
-    its members, each object its run read), sorted, each of which the remote holds."""
+    its members, each object its run read), sorted, each of which the remote holds. With
+    ``core.watch_undeclared`` on, also what the runs that made it used without declaring it
+    (``used.fetch``)."""
 
     run_key: str
     entry: run_history.RunCacheEntry
     objects: list[str]
+    uses: list[types.UndeclaredUse] = []
 
 
 type MissKind = Literal[
@@ -531,6 +543,7 @@ async def _listed_row(
 
 async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its listings read
     remote: protocol.RowSource,
+    stage_name: str,
     run_key: str,
     listed: _Listed,
     published: cache.Published,
@@ -551,7 +564,8 @@ async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its
     lacks (``_held``, ``jobs`` requests at once; with ``readable``, it also says which of them a
     download cannot read now). Returns the hit, the non-listing objects the cache lacked that the
     remote confirmed, and of those, by hash, each a download cannot read now, with why; or the
-    miss that names why the row restores nothing."""
+    miss that names why the row restores nothing, also where the remote does not say what the runs
+    that made it used (``RowHit.uses``)."""
     named = listed.named
     for record in listed.records:
         read = held.get(record["hash"])
@@ -571,8 +585,16 @@ async def _checked_files(  # noqa: PLR0913 - the row so far, the stores, and its
     )
     if isinstance(confirmed, RowMiss):
         return confirmed
+    uses = list[types.UndeclaredUse]()
+    if config.get_watch_undeclared():
+        made = {output["path"]: output["hash"] for output in listed.entry["output_hashes"]}
+        result = used_records.result_key(run_history.local_run_cache_key(run_key), made)
+        try:
+            uses = await used.fetch(remote, stage_name, result)
+        except exceptions.RemoteError as e:
+            return request_miss(e)
     lacking, unreadable = confirmed
-    return RowHit(run_key, listed.entry, sorted(named)), lacking, unreadable
+    return RowHit(run_key, listed.entry, sorted(named), uses), lacking, unreadable
 
 
 def _by_hash(
@@ -727,13 +749,33 @@ async def _fetch_row(
     if miss is not None:
         return miss, downloaded
     checked = await _checked_files(
-        remote, run_key, listed, published, jobs, held=dict[str, ListingRead](), listings=None
+        remote,
+        stage_name,
+        run_key,
+        listed,
+        published,
+        jobs,
+        held=dict[str, ListingRead](),
+        listings=None,
     )
     if isinstance(checked, RowMiss):
         return checked, downloaded
     hit, to_download, _ = checked
     miss = await _download(remote, to_download, cache_dir, downloaded, jobs)
+    if miss is None:
+        miss = await _keep_uses(hit, cache_dir)
     return (hit if miss is None else miss), downloaded
+
+
+async def _keep_uses(hit: RowHit, cache_dir: pathlib.Path) -> RowMiss | None:
+    """Keep in the cache what the runs that made ``hit``'s result used. Restored without that, a
+    later change of it would go unseen: so the miss, where it cannot be kept."""
+    try:
+        await asyncio.to_thread(used_records.add, cache_dir, hit.uses)
+    except OSError as error:
+        why = exceptions.describe_error(error)
+        return RowMiss("error", safe_detail(f"what its run used could not be kept: {why}"))
+    return None
 
 
 async def lookup_row(
@@ -788,6 +830,7 @@ async def lookup_row(
         if miss is not None
         else await _checked_files(
             remote,
+            stage_name,
             run_key,
             listed,
             published,
@@ -819,10 +862,12 @@ async def fetch_hit(
     the cache lacks (``uncached``), ``jobs`` at once, each checked against its hash
     (``_download``), without reading the row again. A pull scans the cache again, so it can also
     fetch and check an object that was local during the walk and whose remote existence was not
-    checked then. Returns None when the cache then holds every object, else the miss; and each
-    object downloaded, in order, a miss's too."""
+    checked then. Returns None when the cache then holds every object and what the runs used
+    (``_keep_uses``), else the miss; and each object downloaded, in order, a miss's too."""
     downloaded = list[str]()
     miss = await _download(remote, uncached(cache_dir, hit.objects), cache_dir, downloaded, jobs)
+    if miss is None:
+        miss = await _keep_uses(hit, cache_dir)
     return miss, downloaded
 
 
@@ -909,6 +954,8 @@ class StageRow(NamedTuple):
     objects: list[str]
     cause: str
     unstored: Mapping[str, bytes]
+    result: str = ""
+    """The result that the lock records (``used.result_of``), "" where it has no run key."""
 
 
 def _unreadable_lock(path: pathlib.Path) -> str | None:
@@ -992,6 +1039,7 @@ def stage_row(
                 lock_data["dep_hashes"],
                 outs,
             )
+            result = used.result_of(lock_data, declared, outs)
     except RecursionError:
         lock_path = lock.resolve_stage_lock_path(
             stage_lock.stages_dir, stage_name, disk.DISK, published=None
@@ -1005,9 +1053,9 @@ def stage_row(
             ),
         )
     if not run_history.run_cache_restores(outs):
-        return StageRow(run_key, None, objects, _METRIC_OUTPUT, listings)
+        return StageRow(run_key, None, objects, _METRIC_OUTPUT, listings, result)
     if skip.records_no_executable_bits(lock_data):
-        return StageRow(run_key, None, objects, _NO_EXECUTABLE_BITS, listings)
+        return StageRow(run_key, None, objects, _NO_EXECUTABLE_BITS, listings, result)
     input_hash = run_history.local_run_cache_key(run_key)
     with state.open_readonly(state_dir, create=False) as db:
         try:
@@ -1016,18 +1064,18 @@ def stage_row(
             why = f"the local run-cache row {stage_name}:{input_hash} cannot be read: {e}"
             return RowPush("failed", 0, safe_detail(why))
     if entry is None:
-        return StageRow(run_key, None, objects, _NO_LOCAL_ROW, listings)
+        return StageRow(run_key, None, objects, _NO_LOCAL_ROW, listings, result)
     recorded = {
         types.identity_key(identity): types.hash_and_bit(hash_info)
         for identity, hash_info in lock_data["output_hashes"].items()
     }
     held = {output["path"]: types.entry_hash_and_bit(output) for output in entry["output_hashes"]}
     if held != recorded:
-        return StageRow(run_key, None, objects, _OTHER_OUTPUTS, listings)
+        return StageRow(run_key, None, objects, _OTHER_OUTPUTS, listings, result)
     entry_reads = entry["reads"] if "reads" in entry else []
     if set(entry_reads) != set(lock_data["reads"] if "reads" in lock_data else []):
-        return StageRow(run_key, None, objects, _OTHER_READS, listings)
-    return StageRow(run_key, entry, objects, "", listings)
+        return StageRow(run_key, None, objects, _OTHER_READS, listings, result)
+    return StageRow(run_key, entry, objects, "", listings, result)
 
 
 def row_url(url: str, stage_name: str, run_key: str) -> str:
@@ -1412,13 +1460,23 @@ async def push_stage(
     jobs: int,
 ) -> RowPush:
     """Push ``stage_name``'s objects and row as ``stage_row`` read them (``push_row``, with the
-    listings it read from committed files, ``StageRow.unstored``), a stage with no row naming
+    listings it read from committed files, ``StageRow.unstored``), before them, with
+    ``core.watch_undeclared`` on, what the runs that made its result used: a row without that would
+    bring another machine a result of which a change goes unseen. A stage with no row naming
     why (``StageRow.cause``); a ``failed`` push ``stage_row`` returned (its records cannot be
     read) is returned as it is, nothing sent. `pivot push --remote-run-cache` and `pivot repro
     --push` both push a stage through this, as many at once and each with the ``jobs`` that
     ``push_slots`` gives them."""
     if isinstance(row, RowPush):
         return row
+    if config.get_watch_undeclared() and row.result:
+        try:
+            await used.push_kept(remote, stage_name, row.result, cache_dir)
+        except (exceptions.RemoteError, OSError) as error:
+            why = exceptions.describe_error(error)
+            return RowPush(
+                "failed", 0, safe_detail(f"what its run used could not be pushed: {why}")
+            )
     pushed = await push_row(
         remote,
         cache_dir,

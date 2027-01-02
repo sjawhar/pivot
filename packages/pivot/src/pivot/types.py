@@ -237,12 +237,15 @@ class UndeclaredFind(TypedDict):
 
 class UndeclaredUse(TypedDict):
     """What the run that made one result of a stage used without declaring it
-    (`undeclared.use_of`). StateDB keeps it: another form needs another version there."""
+    (`undeclared.use_of`). The cache keeps it (`storage.used_records`): another form needs another
+    version there."""
 
-    result: str  # `undeclared.result_key`
+    result: str  # `used_records.result_key`
+    outputs: list[str]  # the hash of each output: a collection keeps the record with these
+    made: str  # when, in UTC as ISO 8601: of several records of one result the newest counts more
     finds: list[UndeclaredFind]
     # Why nobody can tell whether it used more than `finds`, in words: empty where everything was
-    # heard, and None where nobody watched, a use that StateDB does not keep.
+    # heard, and None where nobody watched (`undeclared.Asker.keep`).
     unheard: list[str] | None
 
 
@@ -272,8 +275,8 @@ class DeferredWrites(TypedDict, total=False):
     file_hash_entries: list[FileHashEntry]
     no_commit_record: NoCommitRun  # a --no-commit run's keys of its `nocommit:` record
     clear_no_commit_record: bool  # a lock was written: drop the stage's --no-commit record
-    # A lock was written: the record of what its result used, in place of an older one of the same
-    # result. Where nobody watched (`unheard` is None) it only removes that one.
+    # A lock was written: the record of what its result used, which goes into the cache and not
+    # into StateDB (`undeclared.Asker.keep`).
     undeclared_use: UndeclaredUse
     # The objects the run's reads fetched, which the remote index records as `pivot pull` does
     remote_hashes: list[RemoteHashes]

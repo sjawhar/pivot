@@ -18,8 +18,10 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   (`s3_loop`) whichever thread or loop calls it; `_client` raises `RuntimeError` on any other
   loop. One client per method call (`async with self._client()`), shared by a batch's concurrent
   tasks, typed `types_aiobotocore_s3.S3Client` under `TYPE_CHECKING` (stubs:
-  `types-aioboto3[all]`, a dev dependency), not `Any`. `S3Remote._client` says when credentials
-  resolve and why clients open one at a time.
+  `types-aioboto3[all]`, a dev dependency), not `Any`. `S3Remote._new_client` says when
+  credentials resolve and why clients open one at a time.
+- A client costs more CPU than a small request: a caller that makes many single requests, a few
+  for each stage for example, makes them inside `async with remote.one_client()`.
 - Blocking work on the loop of S3 requests holds up every S3 request of the process: run a file
   read or write, or a download's staging in the cache, through `keys.to_its_end`.
 - An MFA prompt never shows on that loop's daemon thread, which no Ctrl-C reaches. Prompts show
@@ -35,9 +37,9 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   `RemoteConnectionError` that names why; the remote itself opens, because botocore builds its
   credential providers only as a client opens.
 - GCS (`gcs.GCSRemote`, gcloud-aio-storage on aiohttp): one `aiohttp.ClientSession` per method
-  call, and Pivot's own `aiohttp.ClientTimeout` on every storage request, because gcloud-aio's
-  defaults are whole-request deadlines too short for large objects. Read the module docstring and
-  `_upload` before you change uploads, retries or error text.
+  call or `one_client` block, and Pivot's own `aiohttp.ClientTimeout` on every storage request,
+  because gcloud-aio's defaults are whole-request deadlines too short for large objects. Read the
+  module docstring and `_upload` before you change uploads, retries or error text.
 
 ## Backends
 
@@ -58,7 +60,10 @@ Tests: `uv run pytest packages/pivot/tests/remote -n auto`.
   (`reads.unavailable`); a push (`sync._push_objects`) and `status --remote`
   (`sync.compare_status`) correct it.
 - Never write a run-cache row unconditionally
-  ([How a push writes a row](../../../../../docs/guides/remote-storage.md#how-a-push-writes-a-row)).
+  ([How a push writes a row](../../../../../docs/guides/remote-storage.md#how-a-push-writes-a-row)),
+  nor the object of what a result's runs used (`used.py`), which lies beside the rows at the
+  result's key and goes through the same methods. A failed request for it fails the push, pull or
+  fetch as a failed object transfer does, and makes a row read a miss (`run_cache._checked_files`).
 - No GCS error or log line carries an HTTP client exception's str or repr, or chains one as its
   cause: aiohttp's repr holds the request headers, and so the bearer token. Report the status and
   Google's message and raise `from None` (`gcs._describe`, `gcs._remote_error`).

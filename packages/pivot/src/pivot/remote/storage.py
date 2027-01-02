@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import functools
 import logging
 import os
@@ -379,6 +380,12 @@ async def _stream_upload(
             raise
 
 
+# The block of ``S3Remote.one_client`` that this is in: the remote and its client
+_block: contextvars.ContextVar[tuple[object, batch.OneClient[S3Client]] | None] = (
+    contextvars.ContextVar("pivot_s3_block", default=None)
+)
+
+
 class S3Remote:
     """Async S3 remote storage backend.
 
@@ -394,7 +401,7 @@ class S3Remote:
     contain locks tied to that loop. Each method opens a client with its own connection pool.
     Serial client opens resolve credentials once per session, including concurrent first calls
     and object reads from several threads (``object_answers.ObjectBytes``). Batch methods share
-    one client across their concurrent tasks.
+    one client across their concurrent tasks, and so do all methods inside ``one_client``.
     """
 
     _bucket: str
@@ -460,10 +467,33 @@ class S3Remote:
         return f"s3://{self._bucket}"
 
     @contextlib.asynccontextmanager
+    async def one_client(self) -> AsyncIterator[None]:
+        """One client, closed on the loop of S3 requests that it opened on."""
+        shared = batch.OneClient(self._new_client)
+        token = _block.set((self, shared))
+        try:
+            yield
+        finally:
+            _block.reset(token)
+            # The loop ended with the process: the block's own error or stop goes on
+            with contextlib.suppress(exceptions.RemoteError):
+                await s3_loop.run_on_s3_loop(shared.close)
+
+    @contextlib.asynccontextmanager
     async def _client(self) -> AsyncIterator[S3Client]:
-        """An S3 client from the instance's session, for one method call, opened only on the loop
-        of S3 requests (a method that opens one is an ``_s3_client_method``; anywhere else this
-        raises ``RuntimeError``), one at a time under the instance's opening lock
+        """The client of one method call: the block's inside ``one_client``, else a new one."""
+        block = _block.get()
+        if block is not None and block[0] is self:
+            yield await block[1].get()
+            return
+        async with self._new_client() as s3:
+            yield s3
+
+    @contextlib.asynccontextmanager
+    async def _new_client(self) -> AsyncIterator[S3Client]:
+        """An S3 client from the instance's session, opened only on the loop of S3 requests (a
+        method that opens one is an ``_s3_client_method``; anywhere else this raises
+        ``RuntimeError``), one at a time under the instance's opening lock
         (``s3_loop.client_lock``). There the session's credential providers take Pivot's MFA
         prompter before the client opens (``s3_loop.prompt_through_pivot``). Where the profile
         asks an MFA code, its initial deferred credentials resolve under that lock once the

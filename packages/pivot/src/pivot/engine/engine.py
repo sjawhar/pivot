@@ -694,6 +694,21 @@ def _deferred_writes_to_apply(
     return writes or None, file_hash_entries
 
 
+def _keep_used(
+    asker: undeclared.Asker | None,
+    writes: types.DeferredWrites,
+    state_db: state_mod.StateDB,
+    object_root: pathlib.Path,
+) -> None:
+    """Take the record of what a stage's run used out of ``writes`` and keep it in the cache
+    (``undeclared.Asker.keep``). ``asker`` is None with the setting off, where none is kept."""
+    if asker is not None:
+        asker.settle(writes, state_db)
+    use = writes.pop("undeclared_use")
+    if asker is not None:
+        asker.keep(object_root, use, state_db, writes.setdefault("file_hash_entries", []))
+
+
 def _split_project_writes(
     writes: types.DeferredWrites, stage_state_dir: pathlib.Path, project_state_dir: pathlib.Path
 ) -> tuple[types.DeferredWrites, types.DeferredWrites | None]:
@@ -3756,12 +3771,14 @@ class Engine:
             stage_info = self._get_stage(stage_name)
             stage_state_dir = registry.get_stage_state_dir(stage_info, scope.state_dir)
             if writes is not None:
-                if scope.asker is not None:
+                if "undeclared_use" in writes:
                     state_db = scope.state_dbs.write(stage_state_dir)
                     # Shielded: the lock is written, and without this record a change of what its
                     # run used would go unseen. In a thread: it can read a large file.
                     with anyio.CancelScope(shield=True):
-                        await anyio.to_thread.run_sync(scope.asker.settle, writes, state_db)
+                        await anyio.to_thread.run_sync(
+                            _keep_used, scope.asker, writes, state_db, scope.cache_dir / "files"
+                        )
                 writes, project_writes = _split_project_writes(
                     writes, stage_state_dir, scope.state_dir
                 )

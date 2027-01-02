@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
 import functools
 import hashlib
 import json
@@ -206,6 +207,12 @@ class _Counted:
         return self.size
 
 
+# The block of ``GCSRemote.one_client`` that this is in: the remote and its client
+_block: contextvars.ContextVar[tuple[object, batch.OneClient[Storage]] | None] = (
+    contextvars.ContextVar("pivot_gcs_block", default=None)
+)
+
+
 class GCSRemote:
     """Async Google Cloud Storage remote backend.
 
@@ -266,7 +273,28 @@ class GCSRemote:
         return f"gs://{self._bucket}/{key}"
 
     @contextlib.asynccontextmanager
+    async def one_client(self) -> AsyncIterator[None]:
+        """One client, and so one token request."""
+        shared = batch.OneClient(self._new_client)
+        token = _block.set((self, shared))
+        try:
+            yield
+        finally:
+            _block.reset(token)
+            await shared.close()
+
+    @contextlib.asynccontextmanager
     async def _client(self) -> AsyncIterator[Storage]:
+        """The client of one method call: the block's inside ``one_client``, else a new one."""
+        block = _block.get()
+        if block is not None and block[0] is self:
+            yield await block[1].get()
+            return
+        async with self._new_client() as client:
+            yield client
+
+    @contextlib.asynccontextmanager
+    async def _new_client(self) -> AsyncIterator[Storage]:
         """A gcloud-aio-storage client on one aiohttp session, with credentials in hand.
 
         A token request that cannot connect or times out (gcloud-aio-auth tries it 5 times)

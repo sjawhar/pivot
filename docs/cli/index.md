@@ -341,7 +341,7 @@ pivot repro [STAGES...] [OPTIONS]
 | `--allow-missing` | Allow missing dep files if tracked (`.pvt` exists). Only affects `--dry-run` and `--explain`, and is refused (exit 2) without one of them. Refused (exit 2) with `--all --keep-going` and neither `--watch` nor `--fail-fast`: that mode excludes each stage with a missing input. |
 | `--all` | Run stages across all pipelines in the project. A failed pipeline load is reported on stderr and makes an otherwise successful command exit 1. |
 | `--remote-run-cache` / `--no-remote-run-cache` | Add the default remote's run-cache row after the lock and eligible local row. Only a key with no local row filed may read the remote; an unusable filed local row makes the stage run. Predictions say `would restore (remote run cache)` or `RESTORE (remote run cache)`, without restoring or storing remote objects locally. Refused (exit 2) with `--watch`, `--serve` and `--tui`, including predictions. Default: `remote.run_cache` ([Sharing Run-Cache Rows](../guides/remote-storage.md#sharing-run-cache-rows)) |
-| `--push` / `--no-push` | Push each stage's objects and run-cache row to the default remote as soon as the stage finishes, so that `pivot repro --remote-run-cache` in another clone restores it with no run; a push that fails is named after the summary and the command exits 1. Refused (exit 2) with `--dry-run`, `--explain`, `--watch`, `--serve` and `--tui`. Default: the `remote.push_on_repro` config key |
+| `--push` / `--no-push` | Push each stage's objects and run-cache row to the default remote as soon as the stage finishes, so that `pivot repro --remote-run-cache` in another clone restores it with no run; with `core.watch_undeclared` on, the records of what the runs that made its result used go before the row ([What Gets Transferred](../guides/remote-storage.md#what-gets-transferred)). A push that fails is named after the summary and the command exits 1. Refused (exit 2) with `--dry-run`, `--explain`, `--watch`, `--serve` and `--tui`. Default: the `remote.push_on_repro` config key |
 
 **Examples:**
 
@@ -1204,6 +1204,8 @@ Before it skips a file, the push asks the remote whether it holds it: it asks ab
 
 With `--remote-run-cache` and no targets, a mapped stage that cannot expand is named on stderr, with why, and its instances' rows are not pushed.
 
+With `core.watch_undeclared` on, the push then sends the records that the cache has of what the runs that made a stage's locked result used, for each target's stage, or every stage of the pipeline without targets, each instance of a mapped stage included, before the stage's row where it sends one ([What Gets Transferred](../guides/remote-storage.md#what-gets-transferred)). A mapped stage that cannot expand is named on stderr with why, and the records of its instances stay behind. A record it cannot send counts as failed in the summary, is named on stderr, and fails the push (exit 1). `--dry-run` sends and reads no record.
+
 **Options:**
 
 | Option | Description |
@@ -1230,6 +1232,8 @@ pivot pull [TARGETS...] [OPTIONS]
 
 Without targets, a pull fetches what is committed on disk, read without loading or expanding the pipelines: the outputs and `reads` of every stage lock under the state directory (each instance of a mapped stage included, and a stage the pipeline no longer has), the file or directory every `.pvt` file tracks, and, for each of those locks this pivot can read, the outputs its stage's lock records at git HEAD, so that `pivot diff` can compare an output a local run changed with HEAD's. A lock a newer pivot wrote is read as missing, with a warning that no pull fetches what it records. A pipeline that cannot be imported, or a mapped stage that cannot expand now (its producer edited, or not fingerprintable), still has its committed outputs fetched, so a later run reuses them. A file on the remote that nothing references, such as an output a later run superseded, is not fetched. Of the referenced files, the pull asks only for those the remote lists: one the remote lacks (a metric included, which git carries) is not a failure of the transfer, and checkout then names what it could not restore and exits 1. Without a pipeline, a pull with no targets needs `--all` to restore stage outputs, and `pivot status` suggests `pivot pull --all` there; `pivot fetch` needs no pipeline.
 
+With `core.watch_undeclared` on, the pull also brings into the cache the remote's records of what the runs that made a stage's locked result used, for each target's stage, or every stage of the pipeline without targets, each instance of a mapped stage included once the objects came ([What Gets Transferred](../guides/remote-storage.md#what-gets-transferred)). A mapped stage that cannot expand is named on stderr with why, and the records of its instances stay behind. A record it cannot fetch counts as failed in the summary, is named on stderr, and fails the pull (exit 1) before the checkout. `--dry-run` reads no record.
+
 **Options:**
 
 | Option | Description |
@@ -1255,7 +1259,7 @@ pivot fetch [TARGETS...] [OPTIONS]
 
 **Arguments:**
 
-- `TARGETS` - Stage names or file paths to fetch (optional), as `pivot pull` takes them; without targets, fetches what `pivot pull` without targets fetches
+- `TARGETS` - Stage names or file paths to fetch (optional), as `pivot pull` takes them; without targets, fetches what `pivot pull` without targets fetches. With `core.watch_undeclared` on, it brings the records of what a run used as `pivot pull` does, and a record it cannot fetch fails it (exit 1)
 
 **Options:**
 
@@ -1808,7 +1812,7 @@ pivot config unset default_remote
 | `core.run_history_retention` | Runs kept in run history. When the history holds more, each run's prune drops the oldest runs and the run-cache rows older than the oldest run it keeps, the row `pivot commit` files included ([Run-cache keys and restores](../concepts/caching.md#run-cache-keys-and-restores)) | `100` |
 | `core.state_dir` | Where Pivot keeps lock files, the state database, the default cache, the RPC socket, secret keys and plot galleries. Set it in the project's `.pivot/config.yaml`; a global value is ignored with a warning, and `config set --global core.state_dir` is refused. Two projects must never point at the same directory | `.pivot` |
 | `core.keyed_index_distributions` | Distribution names whose package-index installs get installed-file `dist:` keys, just like git or local installs; see below | `[]` |
-| `core.watch_undeclared` | Run a stage again when a file or an environment variable changed that it used and does not declare ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)) | `false` |
+| `core.watch_undeclared` | Run a stage again when a file or an environment variable changed that it used and does not declare ([What a stage uses and does not declare](../concepts/caching.md#what-a-stage-uses-and-does-not-declare)); `pivot push`, `pull`, `fetch`, `repro --push` and `--remote-run-cache` then also carry the records of what each result's runs used ([What Gets Transferred](../guides/remote-storage.md#what-gets-transferred)) | `false` |
 | `excused` | Environment variables, and files outside the project by their absolute path, whose change starts no stage with `core.watch_undeclared` on, each with the reason, which the output names: `excused.BUILD_ID`. A line without a reason, or with a path in the project, is refused ([What the settings excuse](../concepts/caching.md#what-the-settings-excuse)) | `{}` |
 | `resources` | Scheduler resource capacities | `{}` |
 | `remote.jobs` | Parallel transfer jobs | `20` |
@@ -1966,6 +1970,11 @@ would remove; a refused run prunes nothing and removes nothing. Pruning does not
 `.pivot/state.lmdb/`: deleting rows frees pages inside the file for reuse, and the file itself
 shrinks only when you delete the directory. The first `pivot gc` of a project that has never
 cached anything reports nothing to remove and exits 0.
+
+It also removes each record of what a result's runs used that is older than `--grace-hours`,
+once one of that result's outputs is named by no record above; a result with no outputs keeps
+its records. The summary, `--json` and `--dry-run` count none of them, and a run that keeps every
+object removes none ([Caching](../concepts/caching.md#pivot-gc)).
 
 **Examples:**
 

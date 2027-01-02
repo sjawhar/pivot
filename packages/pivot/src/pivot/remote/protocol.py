@@ -9,6 +9,7 @@ from pivot.remote import storage
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
     from pathlib import Path
 
     from pivot.remote import batch, keys
@@ -61,6 +62,12 @@ class RemoteStorage(RowSource, Protocol):
     @property
     def url(self) -> str:
         """Normalized URL for identity comparison."""
+        ...
+
+    def one_client(self) -> AbstractAsyncContextManager[None]:
+        """Send every request of the block, and of the tasks made inside it, through one client,
+        which opens with the first of them: for a caller with many single requests that end before
+        the block does."""
         ...
 
     async def exists(self, cache_hash: str) -> bool: ...

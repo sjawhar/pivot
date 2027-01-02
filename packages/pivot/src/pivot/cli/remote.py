@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
     from pivot.expansion import Expansion, MissingListing
-    from pivot.registry import MapTemplate, PipelineLike
+    from pivot.registry import MapTemplate, PipelineLike, RegistryStageInfo
     from pivot.status import WalkResult
     from pivot.storage import listing
     from pivot.types import StageExplanation
@@ -210,6 +210,57 @@ def _expand_mapped_targets(
             )
     _refuse_mapped_targets(mapped, result)
     return cli_helpers.require_expanded_targets(targets, result), downloaded, walked
+
+
+def _unmoved(*, rows: bool) -> str:
+    """What a transfer without targets moves of each stage beside its objects: its run-cache row
+    (``rows``), and with ``core.watch_undeclared`` on, what the runs that made its result used."""
+    records = "records of what their runs used"
+    if not config.get_watch_undeclared():
+        return "run-cache rows"
+    return f"run-cache rows and the {records}" if rows else records
+
+
+def _instances_once_pulled(
+    targets: tuple[str, ...], pipeline: PipelineLike | None, done: str
+) -> Callable[[], dict[str, RegistryStageInfo]] | None:
+    """For a fetch or pull without targets, the stages whose records come, read once the objects
+    came (``transfer.pull``'s ``used_stages``): a listing that came with them can first name a
+    mapped stage's instances (``_expand_every_instance``)."""
+    if targets or pipeline is None:
+        return None
+    return functools.partial(_expand_every_instance, pipeline, _unmoved(rows=False), done)
+
+
+def _expand_every_instance(
+    pipeline: PipelineLike, what: str, done: str
+) -> dict[str, RegistryStageInfo]:
+    """Every stage of the pipeline, each mapped stage's instances included, for a transfer
+    without targets of the run-cache rows or, with ``core.watch_undeclared`` on, of what each
+    result's run used (``used.push_all``, ``used.pull_all``): the objects travel without it, as
+    they are read from every lock, but a row or record is a stage's, and a pipeline lists an
+    instance only once expanded (``cli_helpers.expand_mapped_stages``'s ``pullable``, as `pivot
+    pull --remote-run-cache` expands). A mapped stage that cannot expand is named, with why: the
+    ``what`` of its instances are not ``done``. Where what a run used travels, so is one that waits
+    for a stage before it: whoever gets its results would miss a change that this record shows."""
+    expanded, _ = cli_helpers.expand_mapped_stages(pullable=True)
+    watching = config.get_watch_undeclared()
+    for name in pipeline.list_templates():
+        if name in (expanded["not_expanded"] if watching else expanded["refused"]):
+            click.echo(
+                display.terminal_message(
+                    display.compose(
+                        "Warning: '{name}' cannot expand, so the {what} of its instances are "
+                        + "not {done}: {why}",
+                        name=name,
+                        what=what,
+                        done=done,
+                        why=expanded["not_expanded"][name],
+                    )
+                ),
+                err=True,
+            )
+    return cli_helpers.get_all_stages()
 
 
 def _templates(pipeline: PipelineLike | None) -> dict[str, MapTemplate] | None:
@@ -596,23 +647,8 @@ def push(
     # Per-stage state_dir lookup when pipeline is available (e.g., --all mode)
     pipeline = cli_decorators.get_pipeline_from_context()
     targets, _, _ = _expand_mapped_targets(targets, pipeline)
-    if rows_on and not targets and pipeline is not None:
-        # Every stage's row goes: each mapped stage's instances' too, which a pipeline lists
-        # once expanded, as `pivot pull --remote-run-cache` expands them
-        expanded, _ = cli_helpers.expand_mapped_stages(pullable=True)
-        for name in pipeline.list_templates():
-            if name in expanded["refused"]:
-                click.echo(
-                    display.terminal_message(
-                        display.compose(
-                            "Warning: '{name}' cannot expand, so the run-cache rows of its "
-                            + "instances are not pushed: {why}",
-                            name=name,
-                            why=expanded["not_expanded"][name],
-                        )
-                    ),
-                    err=True,
-                )
+    if not targets and pipeline is not None and (rows_on or config.get_watch_undeclared()):
+        _expand_every_instance(pipeline, _unmoved(rows=rows_on), "pushed")
     all_stages = cli_helpers.get_all_stages() if pipeline is not None else None
     templates = _templates(pipeline)
 
@@ -835,6 +871,7 @@ def fetch(
             all_stages=all_stages,
             templates=templates,
             prefetched=prefetched,
+            used_stages=_instances_once_pulled(targets, pipeline, "fetched"),
         )
 
     if not quiet:
@@ -992,6 +1029,7 @@ def pull(  # noqa: PLR0913 - one value per option
             all_stages=all_stages,
             templates=templates,
             prefetched=prefetched,
+            used_stages=_instances_once_pulled(targets, pipeline, "pulled"),
         )
 
     if not quiet:

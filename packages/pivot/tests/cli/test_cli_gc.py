@@ -18,7 +18,7 @@ import pytest
 import yaml
 
 from pivot import display, exceptions, project, run_history, types, yaml_config
-from pivot.storage import cache, gc, lock, naming, state, track
+from pivot.storage import cache, gc, lock, naming, state, track, used_records
 from tests import deep_input_support, helpers, recursion_gc_cases, recursion_gc_support
 from tests.cli import gc_project
 
@@ -674,6 +674,54 @@ def test_gc_leaves_the_prefix_lock_and_temporary_entries(
     assert gc_project.keys(workspace) == set(), result.output
     assert temp.exists(), "a temporary entry a publisher owns was removed"
     assert (prefix / cache.PREFIX_LOCK).exists(), "the prefix lock was removed"
+
+
+# =============================================================================
+# What the runs that made a result used goes with the result's outputs
+# =============================================================================
+
+
+def _helper_used(output: str, result: str) -> types.UndeclaredUse:
+    """A record of what the run that made ``result``, of the one output ``output``, used."""
+    find = types.UndeclaredFind(question={"file": "table.yaml"}, answer="a", carried=False)
+    return types.UndeclaredUse(
+        result=result, outputs=[output], made="", finds=[find], unheard=["a program"]
+    )
+
+
+def test_gc_removes_what_a_run_used_once_nothing_names_its_output_and_the_grace_is_over(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner
+) -> None:
+    unnamed = gc_project.publish(workspace, "unnamed")
+    result = "a" * 64
+    used_records.keep(workspace["object_root"], _helper_used(unnamed, result))
+
+    young = gc_project.run(runner, "--yes", "--grace-hours", "1")
+    assert young.exit_code == 0, young.output
+    assert used_records.read(workspace["object_root"], result) != [], "young, it stays"
+
+    old = gc_project.run(runner, "--yes", "--grace-hours", "0")
+    assert old.exit_code == 0, old.output
+    assert used_records.read(workspace["object_root"], result) == [], old.output
+    assert gc_project.keys(workspace) == set(), "its output went too"
+
+
+def test_gc_keeps_what_a_run_used_while_a_lock_names_its_output(
+    workspace: gc_project.Workspace, runner: click.testing.CliRunner
+) -> None:
+    """The record of a result that nothing names goes in the same collection."""
+    named = gc_project.publish(workspace, "named")
+    unnamed = gc_project.publish(workspace, "unnamed")
+    gc_project.write_lock(workspace, outs={None: types.FileHash(hash=named, isexec=False)})
+    used_records.keep(workspace["object_root"], _helper_used(named, "a" * 64))
+    used_records.keep(workspace["object_root"], _helper_used(unnamed, "b" * 64))
+
+    result = gc_project.run(runner, "--yes", "--grace-hours", "0")
+
+    assert result.exit_code == 0, result.output
+    assert used_records.read(workspace["object_root"], "a" * 64) != [], result.output
+    assert used_records.read(workspace["object_root"], "b" * 64) == [], result.output
+    assert gc_project.keys(workspace) == {named}, result.output
 
 
 # =============================================================================

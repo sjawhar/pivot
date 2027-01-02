@@ -22,6 +22,7 @@ def test_both_backends_satisfy_protocol() -> None:
         missing = [
             m
             for m in (
+                "one_client",
                 "exists",
                 "bulk_exists",
                 "bulk_readable",
