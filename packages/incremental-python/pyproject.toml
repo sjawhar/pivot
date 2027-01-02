@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "incremental-python"
+description = "Records what a piece of work used, keeps the result and decides whether it still holds"
+requires-python = ">=3.13"
+# The version is the crate's, and `wheel.sh` makes it name the commit: 0.2.2+g<first 12 of the commit>.
+dynamic = ["version"]
+
+[tool.maturin]
+# The module in Rust, as the plain file incremental_python.abi3.so at the top of the wheel, and beside it the package in
+# Python that hears what a piece of work uses. The two are of one build, and the module refuses a package of another one
+# (`revision()`, `incremental_watch/_revision.py`). The package goes in as files (`include`): as `python-packages` maturin
+# would make the module a package of its own, incremental_python/__init__.py with the file below it. The source package
+# needs them at its top too, since this file lies there, and the crate a folder deeper.
+module-name = "incremental_python"
+include = [{ path = "incremental_watch/**/*", format = ["sdist", "wheel"] }]
+exclude = [{ path = "incremental_watch/**/__pycache__/**", format = ["sdist", "wheel"] }, { path = "incremental_watch/**/*.pyc", format = ["sdist", "wheel"] }]
+strip = true
+# glibc 2.28 or newer, on x86-64 and on arm64: `wheel.sh` links against it on each machine.
+compatibility = "manylinux_2_28"

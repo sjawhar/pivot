@@ -1,0 +1,5 @@
+GLIBC_2.2.5 { };
+GLIBC_2.3 { realpath; } GLIBC_2.2.5;
+GLIBC_2.3.3 { nftw; nftw64; } GLIBC_2.3;
+GLIBC_2.15 { posix_spawn; posix_spawnp; } GLIBC_2.3.3;
+GLIBC_2.27 { glob; glob64; } GLIBC_2.15;
