@@ -64,7 +64,7 @@ def _helper_engine(
     monkeypatch.setattr(python, "answers_now", answers_now, raising=False)
     monkeypatch.setattr(python, "watch_library", lambda: library, raising=False)
     monkeypatch.setattr(watch, "write_library", write_library, raising=False)
-    record = std_types.SimpleNamespace(__annotations__={"missed_lines": None})
+    record = std_types.SimpleNamespace(__annotations__={"itself": None})
     monkeypatch.setattr(watch, "Record", record, raising=False)
     monkeypatch.setitem(sys.modules, "incremental_python", python)
     monkeypatch.setitem(sys.modules, "incremental_watch", watch)
@@ -516,6 +516,7 @@ def _helper_record(**planned: Any) -> incremental_watch.Record:
     empty: incremental_watch.Record = {
         "files": [],
         "links": [],
+        "itself": [],
         "dirs": [],
         "made_in": {},
         "others_in": {},
@@ -554,6 +555,11 @@ _SUFFIXES = importlib.machinery.all_suffixes()
             },
             ["m/a.txt"],
             id="an-imported-package",
+        ),
+        pytest.param(
+            {"files": ["a.txt"], "links": ["b"], "itself": ["a.txt", "b"]},
+            ["a.txt", "b", "a.txt"],
+            id="a-file-that-it-also-asked-whether-it-is-a-link",
         ),
     ],
 )

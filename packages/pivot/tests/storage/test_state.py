@@ -2180,9 +2180,9 @@ def _helper_store_uses(db: state.StateDB, stored: bytes) -> None:
             json.dumps({"version": 1, "uses": [_helper_use("r1", "a")]}).encode(),
             id="another-version",
         ),
-        pytest.param(b'{"version": 2' + b"0" * 5000 + b"}", id="a-number-python-does-not-read"),
-        pytest.param(b'{"version": 2}', id="no-uses"),
-        pytest.param(b'{"version": 2, "uses": {"result": "r1"}}', id="uses-that-are-no-list"),
+        pytest.param(b'{"version": 3' + b"0" * 5000 + b"}", id="a-number-python-does-not-read"),
+        pytest.param(b'{"version": 3}', id="no-uses"),
+        pytest.param(b'{"version": 3, "uses": {"result": "r1"}}', id="uses-that-are-no-list"),
     ],
 )
 def test_undeclared_record_that_cannot_be_read_reads_as_none_and_is_replaced(
@@ -2194,6 +2194,29 @@ def test_undeclared_record_that_cannot_be_read_reads_as_none_and_is_replaced(
 
         db.apply_deferred_writes("one", DeferredWrites(undeclared_use=_helper_use("r2", "b")))
         assert db.get_undeclared_uses("one") == [_helper_use("r2", "b")]
+
+
+def test_older_record_of_a_look_at_a_link_tells_nobody_whether_it_still_holds(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A record of version 2 says where the link led, and not whether something was there."""
+
+    def find(question: dict[str, Any], answer: str | bool | None) -> UndeclaredFind:
+        return UndeclaredFind(question=question, answer=answer, carried=False)
+
+    others = [
+        find({"link": "here"}, "file"),
+        find({"link": "gone"}, False),
+        find({"file": "link to.txt"}, "link to"),
+    ]
+    link = {"link": "latest"}
+    with state.StateDB(tmp_path) as db:
+        for version, answer in ((2, None), (3, "link runs/1")):
+            finds = [find(link, "link runs/1"), *others]
+            stored = {"version": version, "uses": [{**_USE, "finds": finds}]}
+            _helper_store_uses(db, json.dumps(stored).encode())
+            (use,) = db.get_undeclared_uses("one")
+            assert use["finds"] == [find(link, answer), *others], version
 
 
 _FIND: Final[dict[str, object]] = {
@@ -2246,5 +2269,5 @@ def test_malformed_undeclared_use_is_dropped_and_hides_no_other(
     finds = [{**_FIND, "answer": False}, pair, others]
     whole = {"result": "r0", "finds": finds, "unheard": ["a program"]}
     with state.StateDB(tmp_path) as db:
-        _helper_store_uses(db, json.dumps({"version": 2, "uses": [malformed, whole]}).encode())
+        _helper_store_uses(db, json.dumps({"version": 3, "uses": [malformed, whole]}).encode())
         assert db.get_undeclared_uses("one") == [whole]
