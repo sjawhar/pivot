@@ -727,6 +727,45 @@ def test_files_of_a_folder_are_looked_at_once_for_all_stages(
     assert reads() == [*["a.txt", "b.txt", "c.txt"] * 2, "b.txt"]
 
 
+@pytest.mark.parametrize("has_fault", [False, True])
+def test_stages_that_are_decided_at_once_share_the_looks_at_a_folder(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: pathlib.Path,
+    has_fault: bool,
+) -> None:
+    """Where the one that takes them has a fault, the others take their own."""
+    _helper_engine(monkeypatch)
+    asker, files = _helper_asker(tmp_path), _helper_files(tables, "a.txt", "b.txt", "c.txt")
+    kept, _ = _helper_settled_files(asker, db, {"tables": files})
+    use = UndeclaredUse(result="this", finds=[], files=kept, unheard=[])
+    begin, another, asked = threading.Barrier(4), threading.Event(), list[str]()
+    real = incremental_python.looks_of
+
+    def looks_of(folder: str, names: str) -> bytes:
+        asked.append(folder)
+        if len(asked) > 1:
+            another.set()
+        elif another.wait(0.5) or has_fault:
+            raise OSError("a fault")
+        return real(folder, names)
+
+    monkeypatch.setattr(sys.modules["incremental_python"], "looks_of", looks_of)
+
+    def decide(_stage: int) -> UndeclaredAnswer | None:
+        begin.wait()
+        try:
+            return asker.change([use], "this", db, [])
+        except OSError:
+            return None
+
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        answers = [*pool.map(decide, range(4))]
+    assert answers.count(UndeclaredAnswer()) == (3 if has_fault else 4)
+    assert len(asked) == (4 if has_fault else 1)
+
+
 def test_files_that_look_as_a_result_before_left_them_are_recorded_without_a_look(
     tmp_path: pathlib.Path,
     db: state.StateDB,
