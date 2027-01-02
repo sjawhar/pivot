@@ -1037,7 +1037,7 @@ Elsewhere, this builds it from its source, with Rust 1.98 or newer. On a machine
 x86-64, C code and started programs are not heard:
 
 ```bash
-uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz#subdirectory=tools/incremental/python"
+uv pip install "incremental-python @ https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz#subdirectory=tools/incremental/python"
 ```
 
 The setting can only add a run: a stage
@@ -1048,7 +1048,7 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 
 | The stage used | Its change runs the stage |
 |---|---|
-| A file, a folder's list of names, or whether something is there, also from a program it started | Yes |
+| A file, a folder's list of names, or whether something is there, also from a program it started | Yes, and by way of a link also what is there that the link leads to |
 | An environment variable that the project's own code asks for | Yes: the value Pivot was started with, not one that the code set itself |
 | An environment variable that a script or a compiled program of the project asks for, which the stage starts: `$LEVEL`, `os.environ["LEVEL"]`, `getenv("LEVEL")` | Yes, unless the stage gives it to the script itself (`env={...}`) |
 | One of these that only an import, or an earlier stage in the same worker, asked for | Yes, unless a stage declares it as an input |
@@ -1057,8 +1057,8 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 | What the stage changed itself; a temporary file, and which ones there are; a file of the project that `.pivotignore` names | No |
 | A folder that the stage made itself and then lists | Only what others add to it or remove from it, and not even that where the run that made the result first removed the folder (`shutil.rmtree`), or a link in its place |
 | The system and installed packages, a variable that only a library, an installed program or a compiled program outside of the project asks for, which program, library or module of a started program `PATH`, `LD_LIBRARY_PATH` or `PYTHONPATH` finds, a file's permissions, the network | No |
-| The time of a file, `os.path.getmtime("words.txt")` | No: only its content counts |
-| The size of a file that a started program asks for and does not read: `subprocess.run(["test", "-s", "words.txt"])`, where `words.txt` was empty and gets content | No: read the file, or declare it |
+| The time of a file, `os.path.getmtime("words.txt")`, or its number, `os.stat("words.txt").st_ino` | No: only its content counts |
+| The size of a file that C code or a started program asks for and does not read: `subprocess.run(["test", "-s", "words.txt"])`, where `words.txt` was empty and gets content | No: read the file, or declare it |
 | All variables at once, in a C program that goes through `environ[0]`, `environ[1]` and so on without `getenv` | No: give what it needs as a parameter |
 
 - A worker runs many stages, and a module keeps what it read at its import for each of them. So
@@ -1139,6 +1139,9 @@ says that [it is not known](#what-is-not-known) whether something else changed.
 - A link that the stage itself makes or turns is its own work, but what it reads through that link is
   compared like any other file.
 - A file that `.pivotignore` names starts nothing, also where a stage reads it.
+- Of a path with `..` in it, Pivot compares what it leads to, and not the folder before the `..`: a
+  stage that reads `tables/../words.txt` stays where `tables` goes. Nor does it compare how many hard
+  links a file has (`os.stat("words.txt").st_nlink`), or the names that C code finds by `wordexp`.
 - An output is known by where its folder leads as the stage ends. Where a link above it is turned
   between two commands (`data/p` led to `old`, now to `new`), Pivot misses a later change in `old`,
   which a stage read by that path.
@@ -1178,6 +1181,7 @@ Pivot cannot always know all that the run of a result used:
 - A stage that takes all environment variables at once (`os.environ.copy()`) does not say which of
   them it needs, one that uses the network does not say what came back, and one that asks for the
   end of a file it appends to (`open("runs.log", "a").tell()`) depends on what was there.
+- A file whose name is not UTF-8 is in no record, and the stage says so.
 - Nobody watched a run with the setting off. The record of a run on another machine is not here, nor
   is it in a clone, or after `pivot commit` recorded the outputs.
 

@@ -45,9 +45,11 @@ _LOCK_FORM_PREFIX = b"lockform:"  # Each stage's lock file as JSON (``lock_forms
 # and the `*.pvt` files Pivot wrote into its outputs as its own (`pvt_members`)
 _NOCOMMIT_PREFIX = b"nocommit:"
 # Per stage: what its last results used without declaring it (`types.UndeclaredUse`), newest first,
-# and the version of that form. A record of another version reads as none.
+# and the version of that form. A record of another version reads as none, but one of version 2 as
+# far as it goes: where the stage looked at a link, it lacks what is there that the link leads to.
 _UNDECLARED_PREFIX = b"undeclared:"
-_UNDECLARED_VERSION = 2
+_UNDECLARED_VERSION = 3
+_UNDECLARED_WITHOUT_BEHIND = 2
 _UNDECLARED_KEPT = 5
 # The keys `types.NoCommitRecord` declares that are each a str -> str mapping the reader validates
 # alone; the bit maps are each a str -> bool mapping, `params` is a JSON object, `reads` a list of
@@ -524,13 +526,21 @@ def _is_undeclared_use(value: object) -> typing.TypeGuard[UndeclaredUse]:
 
 
 def _undeclared_uses(value: bytes | None) -> list[UndeclaredUse]:
-    """The uses a stage's `undeclared:` record lists: none where it is no record of this version. A
-    malformed use is dropped and hides no other."""
+    """The uses a stage's `undeclared:` record lists: none where it is of a version that is not
+    read. A malformed use is dropped and hides no other."""
     record = _json_object(value)
-    if record is None or record.get("version") != _UNDECLARED_VERSION:
+    version = None if record is None else record.get("version")
+    if record is None or version not in (_UNDECLARED_VERSION, _UNDECLARED_WITHOUT_BEHIND):
         return []
     uses = record.get("uses")
-    return [use for use in uses if _is_undeclared_use(use)] if _is_list_of(uses, object) else []
+    if not _is_list_of(uses, object):
+        return []
+    found = [use for use in uses if _is_undeclared_use(use)]
+    if version == _UNDECLARED_WITHOUT_BEHIND:
+        for find in (find for use in found for find in use["finds"]):
+            if str(find["answer"]).startswith("link ") and "link" in find["question"]:
+                find["answer"] = None  # nobody can tell, so the stage runs once more
+    return found
 
 
 def lock_form_key(stage_name: str) -> bytes:

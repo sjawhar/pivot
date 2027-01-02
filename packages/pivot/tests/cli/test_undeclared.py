@@ -250,6 +250,86 @@ def test_change_of_something_undeclared_runs_the_stage(
 
 
 @pytest.mark.parametrize(
+    ("used", "before", "after"),
+    [
+        pytest.param('str(os.path.exists("latest/x.txt"))', [], ["runs/1/x.txt"], id="it-comes"),
+        pytest.param('str(os.path.exists("latest/x.txt"))', ["runs/1/x.txt"], [], id="it-goes"),
+        pytest.param('str(os.path.exists("link.txt"))', [], ["runs/1/x.txt"], id="a-file-comes"),
+        pytest.param('str(os.path.exists("link.txt"))', ["runs/1/x.txt"], [], id="a-file-goes"),
+        pytest.param('str(os.path.isdir("latest"))', [], ["runs/1/"], id="a-folder-comes"),
+        pytest.param(
+            'str(subprocess.run(["test", "-e", "link.txt"]).returncode)',
+            [],
+            ["runs/1/x.txt"],
+            id="a-program-looks",
+        ),
+        pytest.param('str(os.path.lexists("latest/"))', [], ["runs/1/"], id="a-slash-at-the-end"),
+        pytest.param(
+            'subprocess.run(["find", "latest/", "-name", "*.txt"], capture_output=True, text=True).stdout',
+            [],
+            ["runs/1/x.txt"],
+            id="a-program-and-a-slash",
+        ),
+    ],
+)
+def test_look_through_a_link_counts_also_where_the_link_leads(
+    project: _Project, used: str, before: list[str], after: list[str]
+) -> None:
+    def put(names: list[str]) -> None:
+        shutil.rmtree(project.root / "runs", ignore_errors=True)
+        for name in ("runs/", *names):
+            if name.endswith("/"):
+                (project.root / name).mkdir(parents=True)
+            else:
+                project.write(name, "1")
+
+    (project.root / "latest").symlink_to("runs/1")
+    (project.root / "link.txt").symlink_to("latest/x.txt")
+    project.write_pipeline(_ONE_STAGE.format(used=used))
+
+    put(before)
+    assert project.repro() == {"one": "No previous run"}
+    assert project.repro() == {}, "nothing changed"
+    put(after)
+    (reason,) = project.repro().values()
+    assert " changed; the result used " in reason
+    assert project.repro() == {}, "the new result used what is there now"
+
+
+def test_name_that_no_record_can_hold_is_said_to_be_unknown(project: _Project) -> None:
+    (project.root / "odd").symlink_to(os.fsdecode(b"a\xff"))
+    project.write_pipeline(_ONE_STAGE.format(used='str(os.path.exists("odd"))'))
+    project.repro()
+    (unknown,) = (reason for reason in project.status()["one"]["unknown"] if "UTF-8" in reason)
+    assert unknown.endswith("a\\udcff")
+
+
+def test_result_of_an_older_pivot_that_looked_through_a_link_runs_once_more(
+    project: _Project,
+) -> None:
+    """Its record lacks what is where the link leads, so nobody can tell whether that changed."""
+    (project.root / "link.txt").symlink_to("there.txt")
+    project.write_pipeline(_ONE_STAGE.format(used='str(os.path.exists("link.txt"))'))
+    project.repro()
+    key = state._UNDECLARED_PREFIX + b"p/one"
+    with (
+        state.StateDB(project.root / ".pivot") as db,
+        db._write_transaction(timeout=5) as transaction,
+    ):
+        record = json.loads(cast("bytes", transaction.get(key)))
+        finds = record["uses"][0]["finds"]
+        record["uses"][0]["finds"] = [
+            find for find in finds if find["question"] == {"link": "link.txt"}
+        ]
+        transaction.put(key, json.dumps({**record, "version": 2}).encode())
+
+    unknown = f"nobody can tell whether {_reason('link.txt')}"
+    assert project.status()["one"]["reason"] == unknown
+    assert project.repro() == {"one": unknown}
+    assert project.repro() == {}
+
+
+@pytest.mark.parametrize(
     ("used", "files", "change"),
     [
         pytest.param("getpass.getuser()", {}, _set("LOGNAME"), id="a-variable-of-a-library"),
@@ -1391,7 +1471,7 @@ def test_older_package_stops_the_run(used_table: _Project) -> None:
     hidden = used_table.home / "hidden"
     hidden.mkdir()
     (hidden / "sitecustomize.py").write_text(
-        "import incremental_watch\ndel incremental_watch.Record.__annotations__['missed_lines']\n"
+        "import incremental_watch\ndel incremental_watch.Record.__annotations__['itself']\n"
     )
     used_table.env["PYTHONPATH"] = str(hidden)
 

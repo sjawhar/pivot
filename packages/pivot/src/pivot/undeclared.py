@@ -40,7 +40,7 @@ _logger = logging.getLogger(__name__)
 
 # No index has the package yet. The repository's group `watch` names the same source.
 _SOURCE: Final = (
-    "https://github.com/cybermonklabs/legion/archive/ddf8093cffd261bb0a4fbb685ba54a5da4a71236.tar.gz"
+    "https://github.com/cybermonklabs/legion/archive/3422e603e486726573b4943090ca1b684ecbc4ca.tar.gz"
     "#subdirectory=tools/incremental/python"
 )
 _MISSING: Final = (
@@ -89,7 +89,7 @@ def require_package() -> None:
     except ImportError as error:
         why = f"cannot be imported: {error}"
         raise exceptions.ConfigValidationError(_MISSING.format(why)) from error
-    if "missed_lines" not in incremental_watch.Record.__annotations__:  # the newest that is read
+    if "itself" not in incremental_watch.Record.__annotations__:  # the newest that is read
         why = "is an older one, whose records lack what pivot reads"
         raise exceptions.ConfigValidationError(_MISSING.format(why))
 
@@ -371,19 +371,24 @@ def used(root: pathlib.Path, outputs: Iterable[pathlib.Path]) -> Used | None:
                 then = _then(root, record, question, now, moved)
                 carried = name in places
             told.append(UndeclaredFind(question=question, answer=then, carried=carried))
-        unheard = _unheard(record)
+        unheard = _unheard(record, _worker.temporary)
         if _worker.watch.library is not None and "library" not in record["ways"].split():
             _warn_once(_worker.watch.directory, "; ".join(unheard))
         found = Used(told, unheard)
     return found
 
 
-def _unheard(record: incremental_watch.Record) -> list[str]:
+def _unheard(record: incremental_watch.Record, temporary: tuple[str, ...]) -> list[str]:
     """Why nobody knows whether ``record`` has all that the stage used. Two kinds are left out.
     The number of a line that it asked for: an edit that only moves lines runs no stage. And what
     a library can have kept of an earlier stage: each later stage in the worker would say it."""
     left_out = {*record["missed_lines"], *record["earlier_unseen"]}
     texts = [text for text in (*record["unheard"], *record["missed"]) if text not in left_out]
+    texts += [
+        f"its name is not UTF-8, so no record can hold it: {path}"
+        for path in dict.fromkeys([*record["files"], *record["links"], *record["dirs"]])
+        if not _is_text(path) and not os.path.join(path, "").startswith(temporary)
+    ]
     more = len(texts) - _REASONS
     return [
         *map(_shown, texts[:_REASONS]),
@@ -413,7 +418,9 @@ def _questions(
     """The engine's question for each thing in ``record`` that pivot compares for nobody."""
     files = dict.fromkeys(record["files"])
     found: list[dict[str, Any]] = [{"file": path} for path in files]
-    found += [{"link": path} for path in record["links"] if path not in files]
+    links = [path for path in record["links"] if path not in files]
+    # And of a file or a folder that it used: a link that comes in its place is another answer
+    found += [{"link": path} for path in dict.fromkeys([*links, *record["itself"]])]
     for path in record["dirs"]:
         made = record["made_in"][path] if path in record["made_in"] else []
         found.append({"dir_without": [path, made]} if made else {"dir": path})
@@ -670,9 +677,9 @@ class Asker:
             else "the result"
         )
         them = "it" if len(changed) == 1 else "them"
-        return UndeclaredAnswer(
-            f"{shown} changed; {who} used {them}, and the stage does not declare {them}"
-        )
+        unknown = all(find["answer"] is None and "link" in find["question"] for find in changed)
+        what = f"nobody can tell whether {shown} changed" if unknown else f"{shown} changed"
+        return UndeclaredAnswer(f"{what}; {who} used {them}, and the stage does not declare {them}")
 
     def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
         """Turn the ``undeclared_use`` a worker sends into the record that is kept, and add the

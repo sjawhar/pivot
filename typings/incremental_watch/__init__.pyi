@@ -7,6 +7,7 @@ __file__: str
 class Record(TypedDict):
     files: list[str]
     links: list[str]
+    itself: list[str]
     dirs: list[str]
     made_in: dict[str, list[str]]
     others_in: dict[str, list[str]]
