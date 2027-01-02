@@ -487,7 +487,7 @@ def _files(
     """The files that the stage did nothing but read, without those that ``_questions`` leaves
     out. The record has their looks as the stage read them, for ``Asker.settle`` to compare."""
     found = {
-        folder: UndeclaredFiles(names=names, answers=looks)
+        folder: UndeclaredFiles(names=names, answers=looks, looks=None)
         for folder, (names, looks) in record["plain"].items()
         if not os.path.join(folder, "").startswith(temporary)
     }
@@ -517,7 +517,12 @@ def _without(files: UndeclaredFiles, is_left_out: Callable[[str], bool]) -> Unde
     return UndeclaredFiles(
         names="/".join(names[number] for number in kept),
         answers=b"".join(looks[number * size : (number + 1) * size] for number in kept),
+        looks=None,
     )
+
+
+def _digest_of(looks: bytes) -> str:
+    return hashlib.blake2b(looks, digest_size=16).hexdigest()
 
 
 def _path_in(folder: str, name: str) -> str:
@@ -691,6 +696,7 @@ class _Shared(NamedTuple):
     at: tuple[int, int] | None
     looks: dict[tuple[pathlib.Path, str], _Looks]  # by state database and path
     folders: dict[tuple[pathlib.Path, str, str], _FolderLook]  # and by folder and names
+    digests: dict[tuple[str, str], str]  # of the looks alone, by folder and names
 
 
 _WARNS: Final = threading.Lock()
@@ -732,9 +738,9 @@ class Asker:
         # What a stage of this run left, by state database and path (``_contents_then``)
         self._left: dict[tuple[pathlib.Path, str], _Content] = {}
         # The looks and the contents of whole folders of these, by state database, folder and names
-        self._left_in: dict[tuple[pathlib.Path, str, str], tuple[str | bytes, str]] = {}
+        self._left_in: dict[tuple[pathlib.Path, str, str], UndeclaredFiles] = {}
         self._sharing: threading.Lock = threading.Lock()
-        self._shared: _Shared = _Shared(None, {}, {})
+        self._shared: _Shared = _Shared(None, {}, {}, {})
         self._running: int = 0  # stages in a worker
         self._turn: int = 0  # how many have started and ended
         self._fault: str | None = None  # why the engine cannot be asked any more
@@ -828,11 +834,12 @@ class Asker:
             for name, of in finds.items()
         )
 
-    def settle(self, writes: DeferredWrites, state_db: state.StateDB) -> None:
-        """Turn the ``undeclared_use`` a worker sends into the record that is kept, and add the
-        file hashes to save with it. Each file's content takes the place of its look, None where it
-        looks different by now. What the stages of now declare is left out: a later pipeline can
-        have no such stage any more, and the run that finds it gone removes its outputs."""
+    def settle(self, stage: str, writes: DeferredWrites, state_db: state.StateDB) -> None:
+        """Turn the ``undeclared_use`` that the worker of ``stage`` sends into the record that is
+        kept, and add the file hashes to save with it. Each file's content takes the place of its
+        look, None where it looks different by now. What the stages of now declare is left out: a
+        later pipeline can have no such stage any more, and the run that finds it gone removes its
+        outputs."""
         if "undeclared_use" not in writes:
             return
         declared = self._learn()
@@ -854,8 +861,9 @@ class Asker:
                     finds[number] = settled = find.copy()
                     settled["answer"] = contents[path]
         writes["undeclared_use"]["finds"] = finds
+        before = functools.cache(lambda: state_db.get_undeclared_uses(stage))
         writes["undeclared_use"]["files"] = {
-            folder: self._files_then(state_db, read, folder, files)
+            folder: self._files_then(state_db, read, before, folder, files)
             for folder, every in writes["undeclared_use"]["files"].items()
             if (files := self._compared_files(folder, every, declared)) is not None
         }
@@ -905,16 +913,23 @@ class Asker:
         self,
         state_db: state.StateDB,
         read: list[FileHashEntry],
+        before: Callable[[], list[UndeclaredUse]],
         folder: str,
         files: UndeclaredFiles,
     ) -> UndeclaredFiles:
         """A worker's ``files`` of ``folder`` with the content of each in place of its look, as
-        ``_contents_then`` has it. Stages that read the same files left them alike, mostly."""
+        ``_contents_then`` has it. Mostly another stage of this run left the same files alike, or
+        a result of the stage ``before``: a look has one content."""
         names, packed = files["names"], files["answers"]
-        key = state_db.lmdb_path, folder, names
-        if key in self._left_in and self._left_in[key][0] == packed:
-            return UndeclaredFiles(names=names, answers=self._left_in[key][1])
         assert isinstance(packed, bytes), "the worker sends looks"
+        key, looks_then = (state_db.lmdb_path, folder, names), _digest_of(packed)
+        known = [self._left_in[key]] if key in self._left_in else []
+        if not any(one["looks"] == looks_then for one in known):
+            known = [use["files"][folder] for use in before() if folder in use["files"]]
+        for one in known:
+            if one["names"] == names and one["looks"] == looks_then:
+                self._left_in[key] = one
+                return one
         paths = [os.path.join(self._root, _path_in(folder, name)) for name in names.split("/")]
         looks = {
             path: _LOOK + f"{changed} {written} {size} {device} {inode}"
@@ -925,12 +940,16 @@ class Asker:
         found = self._contents_then(state_db, read, looks)
         contents = " ".join(found[path] or _NOT_KNOWN for path in paths)
         left = (self._left.get((state_db.lmdb_path, path)) for path in paths)
-        if all(
+        is_lasting = all(
             one is not None and one.look == look
             for one, look in zip(left, looks.values(), strict=True)
-        ):
-            self._left_in[key] = packed, contents
-        return UndeclaredFiles(names=names, answers=contents)
+        )
+        settled = UndeclaredFiles(
+            names=names, answers=contents, looks=looks_then if is_lasting else None
+        )
+        if is_lasting:
+            self._left_in[key] = settled
+        return settled
 
     def _differing(
         self,
@@ -940,12 +959,15 @@ class Asker:
         files: UndeclaredFiles,
     ) -> Iterator[tuple[UndeclaredFind, str | None]]:
         """Those of the kept ``files`` of ``folder`` that have another content now, each with that.
-        ``read`` is ``change``'s."""
-        now, then = self._folder_now(state_db, read, folder, files["names"]), files["answers"]
-        if now == then or isinstance(then, bytes):
+        ``read`` is ``change``'s. Where all look as they did, each has the content of then."""
+        names, then, looks = files["names"], files["answers"], files["looks"]
+        if isinstance(then, bytes) or (looks and looks == self._looks_now(folder, names)):
+            return
+        now = self._folder_now(state_db, read, folder, names)
+        if now == then:
             return
         for name, before, content in zip(
-            files["names"].split("/"), then.split(" "), now.split(" "), strict=True
+            names.split("/"), then.split(" "), now.split(" "), strict=True
         ):
             if before != content:
                 find = UndeclaredFind(
@@ -954,6 +976,24 @@ class Asker:
                     carried=False,
                 )
                 yield find, content or None
+
+    def _looks_now(self, folder: str, names: str) -> str:
+        """The digest of how the files ``names`` of ``folder`` look now, shared as in
+        ``_contents_now``. Two decisions at once can each take the looks, which is quick."""
+        import incremental_python
+
+        at = self._undisturbed()
+        if at is not None:
+            with self._sharing:
+                if self._shared.at != at:
+                    self._shared = _Shared(at, {}, {}, {})
+                digests = self._shared.digests
+            if (known := digests.get((folder, names))) is not None:
+                return known
+        digest = _digest_of(incremental_python.looks_of(os.path.join(self._root, folder), names))
+        if at is not None:
+            digests[folder, names] = digest
+        return digest
 
     def _folder_now(
         self, state_db: state.StateDB, read: list[FileHashEntry], folder: str, names: str
@@ -966,7 +1006,7 @@ class Asker:
         if at is not None:
             with self._sharing:
                 if self._shared.at != at:
-                    self._shared = _Shared(at, {}, {})
+                    self._shared = _Shared(at, {}, {}, {})
                 look = self._shared.folders.setdefault((state_db.lmdb_path, folder, names), own)
         if look is not own:
             look.done.wait()
@@ -992,7 +1032,7 @@ class Asker:
         if at is not None:
             with self._sharing:
                 if self._shared.at != at:
-                    self._shared = _Shared(at, {}, {})
+                    self._shared = _Shared(at, {}, {}, {})
                 for path in dict.fromkeys(paths):
                     looks = self._shared.looks.setdefault((state_db.lmdb_path, path), own)
                     if looks is not own:

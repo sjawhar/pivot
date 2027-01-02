@@ -243,6 +243,9 @@ class UndeclaredFiles(TypedDict):
     # For each name its look in bytes (`undeclared._LOOK_SIZE`) from the worker. StateDB keeps
     # Pivot's hash of each with a blank between two, "?" for one that changed while the stage ran.
     answers: str | bytes
+    # What StateDB keeps: a digest of all the looks with which they had these contents. None where
+    # one changed while the stage ran, or where a later write can leave a look as it is.
+    looks: str | None
 
 
 class UndeclaredUse(TypedDict):

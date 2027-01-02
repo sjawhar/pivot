@@ -78,6 +78,7 @@ def _helper_engine(
 
     monkeypatch.setattr(python, "answers_now", answers_now, raising=False)
     monkeypatch.setattr(python, "holds_now", holds_now, raising=False)
+    monkeypatch.setattr(python, "looks_of", incremental_python.looks_of, raising=False)
     monkeypatch.setattr(python, "watch_library", lambda: library, raising=False)
     monkeypatch.setattr(watch, "write_library", write_library, raising=False)
     monkeypatch.setitem(sys.modules, "incremental_python", python)
@@ -134,7 +135,7 @@ def _helper_settled(
     writes = DeferredWrites(
         undeclared_use=UndeclaredUse(result="this", finds=[find], files={}, unheard=["a program"])
     )
-    asker.settle(writes, db)
+    asker.settle("one", writes, db)
     assert "undeclared_use" in writes and "file_hash_entries" in writes
     assert writes["undeclared_use"]["unheard"] == ["a program"]
     return writes["undeclared_use"]["finds"], writes["file_hash_entries"]
@@ -646,9 +647,15 @@ def _helper_files(folder: pathlib.Path, *names: str) -> UndeclaredFiles:
     """These files as a worker sends them: with their looks."""
     found = [(folder / name).stat() for name in names]
     looks = [(at.st_ino, at.st_size, at.st_mtime_ns, at.st_ctime_ns, at.st_dev) for at in found]
-    return UndeclaredFiles(
-        names="/".join(names), answers=b"".join(struct.pack("<5Q", *look) for look in looks)
-    )
+    packed = b"".join(struct.pack("<5Q", *look) for look in looks)
+    return UndeclaredFiles(names="/".join(names), answers=packed, looks=None)
+
+
+def _helper_kept(files: UndeclaredFiles, *hashes: str) -> UndeclaredFiles:
+    """A worker's ``files`` with these contents, all of which stay as they look."""
+    assert isinstance(files["answers"], bytes)
+    looks = undeclared._digest_of(files["answers"])
+    return UndeclaredFiles(names=files["names"], answers=" ".join(hashes), looks=looks)
 
 
 def _helper_settled_files(
@@ -657,7 +664,7 @@ def _helper_settled_files(
     """What is kept of a worker's ``files``, and the file hashes to save with it."""
     use = UndeclaredUse(result="this", finds=[], files=files, unheard=[])
     writes = DeferredWrites(undeclared_use=use)
-    asker.settle(writes, db)
+    asker.settle("one", writes, db)
     assert "undeclared_use" in writes and "file_hash_entries" in writes
     assert writes["undeclared_use"]["finds"] == []
     return writes["undeclared_use"]["files"], writes["file_hash_entries"]
@@ -690,27 +697,81 @@ def test_files_of_a_folder_are_looked_at_once_for_all_stages(
     asker, files = _helper_asker(root), _helper_files(tables, "a.txt", "b.txt", "c.txt")
     kept, read = _helper_settled_files(asker, db, {place: files})
     hashes = [cache.hash_file(tables / f"{name}.txt")[0] for name in "abc"]
-    assert kept == {place: UndeclaredFiles(names=files["names"], answers=" ".join(hashes))}
+    assert kept == {place: _helper_kept(files, *hashes)}
     assert [entry[6] for entry in read] == hashes
 
     before = looks()
     assert _helper_settled_files(asker, db, {place: files}) == (kept, [])
     assert looks() == before, "the next stage left them alike"
     some = _helper_files(tables, "a.txt", "c.txt")
-    answers = f"{hashes[0]} {hashes[2]}"
     assert _helper_settled_files(asker, db, {place: some}) == (
-        {place: UndeclaredFiles(names="a.txt/c.txt", answers=answers)},
+        {place: _helper_kept(some, hashes[0], hashes[2])},
         [],
     )
     assert looks() == before, "nor are those of a stage that read others too"
 
     db.save_file_hash_entries(read)
     use = UndeclaredUse(result="this", finds=[], files=kept, unheard=[])
+    for asks in (asker, _helper_asker(root)):
+        assert asks.change([use], "this", db, read_now := []) == UndeclaredAnswer()
+        assert read_now == []
+    assert looks() == before, "they look as they did"
+    assert reads() == ["a.txt", "b.txt", "c.txt"] * 2, "the second time by this test"
+    asker.stage_starts()
+    os.utime(tables / "b.txt", ns=(1, 1))
+    asker.stage_ended()
     for _stage in range(3):
         assert asker.change([use], "this", db, read_now := []) == UndeclaredAnswer()
-        assert read_now == []
+        assert [entry[6] for entry in read_now] == [hashes[1]]
     assert looks() == before + 3
-    assert reads() == ["a.txt", "b.txt", "c.txt"] * 2, "the second time by this test"
+    assert reads() == [*["a.txt", "b.txt", "c.txt"] * 2, "b.txt"]
+
+
+def test_files_that_look_as_a_result_before_left_them_are_recorded_without_a_look(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: pathlib.Path,
+    looks: Callable[[], int],
+) -> None:
+    """By a later command too, and whatever they are by now."""
+    _helper_engine(monkeypatch)
+    names = "a.txt", "b.txt", "c.txt"
+    files = {"tables": _helper_files(tables, *names)}
+    kept, read = _helper_settled_files(_helper_asker(tmp_path), db, files)
+    use = UndeclaredUse(result="before", finds=[], files=kept, unheard=[])
+    db.apply_deferred_writes("one", DeferredWrites(undeclared_use=use, file_hash_entries=read))
+    before = looks()
+    time.sleep(0.02)  # past the clock's tick
+    (tables / "b.txt").write_text("B")
+    assert _helper_settled_files(_helper_asker(tmp_path), db, files) == (kept, [])
+    assert looks() == before
+
+    changed = {"tables": _helper_files(tables, *names)}
+    now, _ = _helper_settled_files(_helper_asker(tmp_path), db, changed)
+    assert now["tables"]["answers"] != kept["tables"]["answers"]
+    assert now["tables"]["looks"] != kept["tables"]["looks"]
+    fewer = {"tables": _helper_files(tables, "a.txt", "b.txt")}
+    now, _ = _helper_settled_files(_helper_asker(tmp_path), db, fewer)
+    assert now["tables"]["names"] == "a.txt/b.txt"
+
+
+def test_files_that_can_change_and_look_as_before_are_compared_by_their_content(
+    tmp_path: pathlib.Path,
+    db: state.StateDB,
+    monkeypatch: pytest.MonkeyPatch,
+    tables: pathlib.Path,
+) -> None:
+    _helper_engine(monkeypatch)
+    monkeypatch.setattr(cache, "hash_file", lambda path, *, pending: ("1f", path.stat()))
+    files = {"tables": _helper_files(tables, "a.txt", "b.txt")}
+    kept, read = _helper_settled_files(_helper_asker(tmp_path), db, files)
+    assert kept == {"tables": UndeclaredFiles(names="a.txt/b.txt", answers="1f 1f", looks=None)}
+    assert read == []
+    use = UndeclaredUse(result="this", finds=[], files=kept, unheard=[])
+    monkeypatch.setattr(cache, "hash_file", lambda path, *, pending: ("2e", path.stat()))
+    changed = _helper_asker(tmp_path).change([use], "this", db, []).changed
+    assert "tables/a.txt" in str(changed) and "tables/b.txt" in str(changed)
 
 
 @pytest.mark.parametrize("edit", ["changed", "gone", "emptied", "not-known"])
@@ -787,7 +848,7 @@ def test_files_that_a_stage_declares_are_left_out_of_their_folder(
     }
 
     content = cache.hash_file(tmp_path / names[0])[0]
-    before = UndeclaredFiles(names="a.txt/one.txt", answers=f"{content} {content}")
+    before = UndeclaredFiles(names="a.txt/one.txt", answers=f"{content} {content}", looks=None)
     use = UndeclaredUse(result="this", finds=[], files={"data/skip": before}, unheard=[])
     (tmp_path / "data/skip/one.txt").write_text("2")
     assert _helper_asker(tmp_path).change([use], "this", db, []) == UndeclaredAnswer()

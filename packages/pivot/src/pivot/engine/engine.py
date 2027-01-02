@@ -3761,7 +3761,9 @@ class Engine:
                     # Shielded: the lock is written, and without this record a change of what its
                     # run used would go unseen. In a thread: it can read a large file.
                     with anyio.CancelScope(shield=True):
-                        await anyio.to_thread.run_sync(scope.asker.settle, writes, state_db)
+                        await anyio.to_thread.run_sync(
+                            scope.asker.settle, stage_name, writes, state_db
+                        )
                 writes, project_writes = _split_project_writes(
                     writes, stage_state_dir, scope.state_dir
                 )

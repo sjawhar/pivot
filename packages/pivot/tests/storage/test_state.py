@@ -2204,7 +2204,7 @@ def test_undeclared_record_that_cannot_be_read_reads_as_none_and_is_replaced(
 
 def test_undeclared_files_are_kept_by_their_directory(tmp_path: pathlib.Path) -> None:
     """Also with names that no other text could divide. An older record has each among its finds."""
-    names = UndeclaredFiles(names="a b.txt/\u00e4\n.txt", answers="1f ?")
+    names = UndeclaredFiles(names="a b.txt/\u00e4\n.txt", answers="1f ?", looks=None)
     use = UndeclaredUse(result="r1", finds=[], files={"data/in": names}, unheard=[])
     with state.StateDB(tmp_path) as db:
         db.apply_deferred_writes("one", DeferredWrites(undeclared_use=use))
@@ -2280,14 +2280,15 @@ _WRONG: Final[dict[str, dict[str, object]]] = {
         pytest.param({"result": "r1", "finds": [_FIND], "unheard": []}, id="no-files"),
         pytest.param({**_USE, "files": []}, id="files-that-are-no-object"),
         pytest.param({**_USE, "files": {"data": "a.txt"}}, id="files-of-a-folder-that-are-a-text"),
-        pytest.param({**_USE, "files": {"data": {"names": "a.txt"}}}, id="files-with-no-answer"),
-        pytest.param(
-            {**_USE, "files": {"data": {"names": ["a.txt"], "answers": "1f"}}},
-            id="files-with-a-list-of-names",
-        ),
-        pytest.param(
-            {**_USE, "files": {"data": {"names": "a.txt/b.txt", "answers": "1f"}}},
-            id="files-with-an-answer-too-few",
+        *(
+            pytest.param({**_USE, "files": {"data": files}}, id=f"files-with-{name}")
+            for name, files in {
+                "no-answer": {"names": "a.txt", "looks": None},
+                "no-looks": {"names": "a.txt", "answers": "1f"},
+                "a-list-of-names": {"names": ["a.txt"], "answers": "1f", "looks": None},
+                "an-answer-too-few": {"names": "a.txt/b.txt", "answers": "1f", "looks": None},
+                "a-number-for-looks": {"names": "a.txt", "answers": "1f", "looks": 1},
+            }.items()
         ),
         pytest.param({**_USE, "unheard": None}, id="a-use-that-nobody-watched"),
         pytest.param({**_USE, "unheard": [1]}, id="a-reason-that-is-no-text"),
@@ -2303,7 +2304,7 @@ def test_malformed_undeclared_use_is_dropped_and_hides_no_other(
     pair = {"question": {"dir_without": ["extra", ["made.txt"]]}, "answer": None, "carried": True}
     others = {"question": {"others_in": ["own", []]}, "answer": "none", "carried": False}
     finds = [{**_FIND, "answer": False}, pair, others]
-    files = {"data": {"names": "a.txt/b.txt", "answers": "1f 2e"}}
+    files = {"data": {"names": "a.txt/b.txt", "answers": "1f 2e", "looks": "0a"}}
     whole = {"result": "r0", "finds": finds, "files": files, "unheard": ["a program"]}
     with state.StateDB(tmp_path) as db:
         _helper_store_uses(db, json.dumps({"version": 4, "uses": [malformed, whole]}).encode())

@@ -520,9 +520,12 @@ def _is_undeclared_find(value: object) -> bool:
 
 def _is_undeclared_files(value: object) -> bool:
     return (
-        _is_dict_of(value, str)
-        and value.keys() == {"names", "answers"}
-        and value["names"].count("/") == value["answers"].count(" ")
+        _is_dict_of(value, object)
+        and value.keys() == {"names", "answers", "looks"}
+        and isinstance(names := value["names"], str)
+        and isinstance(answers := value["answers"], str)
+        and isinstance(value["looks"], str | None)
+        and names.count("/") == answers.count(" ")
     )
 
 
