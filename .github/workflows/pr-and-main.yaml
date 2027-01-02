@@ -30,6 +30,9 @@ concurrency:
 
 env:
   UV_VERSION: 0.13.15
+  # Cargo fetches the engine of incremental-python from Legion by git: with the git CLI it took
+  # 38 s, with Cargo's own library 101 s (one sample each).
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
   lint:
@@ -55,9 +58,10 @@ jobs:
         with:
           python-version-file: pyproject.toml
 
+      # Without incremental-python, which needs Rust: lint needs nothing of it.
       - name: Install dependencies
         run: |-
-          uv sync --all-extras --all-groups --locked
+          uv sync --all-extras --all-groups --locked --no-install-package incremental-python
           echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run lint
@@ -101,9 +105,10 @@ jobs:
         with:
           python-version-file: pyproject.toml
 
+      # Without incremental-python: the type check reads its stubs in typings/.
       - name: Install dependencies
         run: |-
-          uv sync --all-extras --all-groups --locked
+          uv sync --all-extras --all-groups --locked --no-install-package incremental-python
           echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run typecheck
@@ -112,6 +117,7 @@ jobs:
   # In one job the pivot tests take 3 to 5 hours, so each job of this matrix runs a part of them,
   # and `test (pivot)` below judges the parts together.
   test-pivot-part:
+    needs: build-incremental-python
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-24.04
     name: pivot tests (${{ matrix.part }}/${{ strategy.job-total }})
@@ -155,11 +161,28 @@ jobs:
         with:
           python-version-file: pyproject.toml
 
+      # Everything but incremental-python, which `build-incremental-python` builds once for the run.
       - &install-dependencies
         name: Install dependencies
         run: |-
-          uv sync --all-extras --all-groups --locked
+          uv sync --all-extras --all-groups --locked --no-install-package incremental-python
           echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
+
+      - &download-incremental-python
+        name: Download the wheel of incremental-python
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: incremental-python-wheel
+          path: ${{ runner.temp }}/incremental-python
+
+      # PIVOT_TEST_INCREMENTAL_PYTHON: the tests that install pivot into a fresh venv install this
+      # wheel beside it (tests.helpers.engine_requirements), where PyPI lacks the version.
+      - &install-incremental-python
+        name: Install incremental-python
+        run: |-
+          wheel="$(ls "$RUNNER_TEMP"/incremental-python/*.whl)"
+          uv pip install --python .venv/bin/python --no-deps "$wheel"
+          echo "PIVOT_TEST_INCREMENTAL_PYTHON=$wheel" >> "$GITHUB_ENV"
 
       - &run-tests
         name: Run the tests without uv on PATH
@@ -242,6 +265,7 @@ jobs:
           coverage report
 
   test-pivot-tui:
+    needs: build-incremental-python
     if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
     runs-on: ubuntu-24.04
     # From a matrix for the same reason as `test (pivot)`.
@@ -258,7 +282,66 @@ jobs:
       - *install-uv
       - *set-up-python
       - *install-dependencies
+      - *download-incremental-python
+      - *install-incremental-python
       - *run-tests
+
+  # One build of incremental-python for the run, from packages/incremental-python, which the jobs
+  # that run Pivot install. Cargo fetches the engine from Legion by git, about 1.4 GiB of history,
+  # so only this job builds it. uv's build leaves the glibc check off: the wheel is for these runners
+  # alone, and the Release workflow builds the wheels for PyPI (scripts/build_recorder_wheel.py).
+  build-incremental-python:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - *checkout
+      - *install-uv
+      - *set-up-python
+
+      - name: Build the wheel
+        run: |-
+          rustup toolchain install 1.98.0 --profile minimal
+          rustup default 1.98.0
+          uv build --package incremental-python --wheel --out-dir "$RUNNER_TEMP/incremental-python"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: incremental-python-wheel
+          path: ${{ runner.temp }}/incremental-python/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  # The tests of incremental-python, from its folder, with the wheel of the run: the module that
+  # wheel holds (INCREMENTAL_PYTHON_LIB), the C library inside it (WATCH_LIBRARY), and the Python
+  # package from the folder, which has to be of the same build (the module's revision()).
+  test-incremental-python:
+    needs: build-incremental-python
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft != true || vars.CI_RUN_DRAFT_PRS == 'true'
+    runs-on: ubuntu-24.04
+    name: test (${{ matrix.package }})
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        package: [incremental-python]
+
+    steps:
+      - *checkout
+      - *install-uv
+      - *set-up-python
+      - *install-dependencies
+      - *download-incremental-python
+      - *install-incremental-python
+
+      - name: Run the tests of incremental-python
+        working-directory: packages/incremental-python
+        run: |-
+          python="$GITHUB_WORKSPACE/.venv/bin/python"
+          module="$("$python" -I -c 'import incremental_python; print(incremental_python.__file__)')"
+          "$python" -I -c 'import incremental_python, pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(incremental_python.watch_library())' "$RUNNER_TEMP/watch.so"
+          INCREMENTAL_PYTHON_LIB="$module" WATCH_LIBRARY="$RUNNER_TEMP/watch.so" PYTHONPATH="$PWD" \
+            "$python" -m pytest tests -p no:cacheprovider -rs --durations=15
 
   # The suite runs on Linux. A Mac has no library that hears C code and programs, so there the engine
   # decides and nobody watches what a stage uses without declaring it.
